@@ -1691,6 +1691,73 @@ class TestUpstreamLoad:
         assert call.kwargs["limit"] <= plugin.AGG_SOURCE_LIMIT
 
     @pytest.mark.asyncio
+    async def test_cap_reached_is_said_first_and_flagged(self, plugin):
+        # A fetch that stops at the cap makes every row partial. The
+        # result must lead with that and flag it in the summary; a fetch
+        # under the cap must do neither.
+        agg_polygons = [
+            {
+                "group": "A",
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [
+                        [[0, 0], [1, 0], [1, 1], [0, 1], [0, 0]]
+                    ],
+                },
+            }
+        ]
+        source_meta = {
+            "geometryType": "esriGeometryPoint",
+            "fields": [{"name": "OBJECTID", "type": "esriFieldTypeOID"}],
+        }
+        points = [
+            {
+                "geometry": {"type": "Point", "coordinates": [0.5, 0.5]},
+                "properties": {"OBJECTID": i},
+            }
+            for i in range(3)
+        ]
+
+        async def run(cap):
+            with patch.object(
+                plugin,
+                "_fetch_aggregation_polygons",
+                new_callable=AsyncMock,
+                return_value=agg_polygons,
+            ), patch.object(
+                plugin,
+                "_resolve_layer_url",
+                new_callable=AsyncMock,
+                return_value="https://services.arcgis.com/Ce3DhLRthdwbHlfF/FeatureServer/0",
+            ), patch.object(
+                plugin,
+                "_fetch_layer_meta",
+                new_callable=AsyncMock,
+                return_value=source_meta,
+            ), patch.object(
+                plugin,
+                "_paged_geojson_fetch",
+                new=AsyncMock(return_value=points),
+            ):
+                return await plugin._aggregate_by_polygon(
+                    {
+                        "source_item_id": _SOURCE_ID,
+                        "aggregation_item_id": _AGG_ID,
+                        "group_by_field": "OBJECTID",
+                        "max_source_features": cap,
+                    }
+                )
+
+        text, structured = await run(3)
+        assert text.startswith("**PARTIAL RESULT:**")
+        assert "3-feature cap" in text.splitlines()[0]
+        assert structured["summary"]["source_truncated"] is True
+
+        text, structured = await run(10)
+        assert "PARTIAL RESULT" not in text
+        assert structured["summary"]["source_truncated"] is False
+
+    @pytest.mark.asyncio
     async def test_paged_fetch_stops_on_short_page(self, plugin):
         # Simulate a server whose first page returns fewer features than
         # requested — we must not keep paging forever.

@@ -5463,13 +5463,31 @@ class ArcGISHubPlugin(DataPlugin):
                 else None
             ),
         }
+        # The source fetch stopped at the cap: every count and sum below
+        # is over the first `max_source` features only. Said first, in
+        # the summary and above the table, because a reader who stops at
+        # the rows otherwise reports a partial figure as the total.
+        source_truncated = len(source_features) >= max_source
         agg_summary: Dict[str, Any] = {
             "source_features": len(source_points),
             "buckets": len(bucket_list),
             "unmatched": unmatched_count,
+            "source_truncated": source_truncated,
         }
         agg_caveats: List[Dict[str, Any]] = []
+        partial_banner = (
+            [
+                f"**PARTIAL RESULT:** the source fetch stopped at the "
+                f"{max_source:,}-feature cap, so every count and sum "
+                f"below covers only the features read -- do NOT report "
+                f"them as totals. Narrow `source_where` (and add the "
+                f"parts) to cover the whole layer.",
+            ]
+            if source_truncated
+            else []
+        )
         lines = [
+            *partial_banner,
             f"## Aggregation: {source_item_id} -> {aggregation_item_id}",
             f"**City:** {city}  |  **Group field:** `{group_by_field}`",
             f"**Source geometry:** {source_geom_type}  |  "
@@ -8035,6 +8053,14 @@ class ArcGISHubPlugin(DataPlugin):
                     "source_features": {"type": "integer", "minimum": 0},
                     "buckets": {"type": "integer", "minimum": 0},
                     "unmatched": {"type": "integer", "minimum": 0},
+                    "source_truncated": {
+                        "type": "boolean",
+                        "description": (
+                            "True when the source fetch stopped at "
+                            "max_source_features: every count and sum "
+                            "is then partial, not a total."
+                        ),
+                    },
                 },
             },
             "rows": {

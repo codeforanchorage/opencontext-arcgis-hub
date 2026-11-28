@@ -112,6 +112,14 @@ not format-clean.
 
 ## Releases
 
+**1.3.1** — `aggregate_by_polygon` says a capped source fetch first.
+When the source read stops at the feature cap, every count and sum is
+partial; the result already carried a `source_cap_reached` caveat, but
+the text put it after the table, where a model reading the rows had
+already taken them as totals. The text now opens with a
+`**PARTIAL RESULT:**` line, and `summary` gains an optional boolean
+`source_truncated`, so `tools/list` changes.
+
 **1.3.0** — `find_gis_content` falls through to field names when no item
 matches. The portal search reads titles, tags and descriptions, never
 field names, so a topic that is an attribute rather than a layer ("speed
