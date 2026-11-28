@@ -112,6 +112,8 @@ not format-clean.
 
 ## Releases
 
+**1.3.2** — `__version__` matches the tag again (1.3.1 shipped still saying 1.3.0). No code change.
+
 **1.3.1** — `aggregate_by_polygon` says a capped source fetch first.
 When the source read stops at the feature cap, every count and sum is
 partial; the result already carried a `source_cap_reached` caveat, but
