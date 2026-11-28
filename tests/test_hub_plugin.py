@@ -2168,6 +2168,17 @@ class TestValidateServiceUrl:
             "FeatureServer/0"
         )
 
+    def test_foreign_tenant_refusal_names_the_org_id_as_configured(
+        self, plugin
+    ):
+        # Org ids are mixed case; the refusal used to print it lowercased.
+        with pytest.raises(ToolInputError) as exc:
+            plugin._validate_service_url(
+                "https://services.arcgis.com/OTHERORG/arcgis/rest/"
+                "services/X/FeatureServer/0"
+            )
+        assert "'Ce3DhLRthdwbHlfF'" in str(exc.value)
+
     def test_portal_host_is_allowed_for_service_endpoints_only(
         self, plugin
     ):

@@ -3600,7 +3600,14 @@ class ArcGISHubPlugin(DataPlugin):
                         "/rest/services/ endpoint"
                     )
                 return url
-            org_id = (self.plugin_config.org_id or "").lower() if self.plugin_config else ""
+            # As configured, for the message only: org ids are
+            # case-sensitive to read, and the match below is lowercased
+            # on both sides.
+            org_id = (
+                (self.plugin_config.org_id or "")
+                if self.plugin_config
+                else ""
+            )
             path_lower = parsed.path.lower()
             if any(
                 o and path_lower.startswith(f"/{o}/")
