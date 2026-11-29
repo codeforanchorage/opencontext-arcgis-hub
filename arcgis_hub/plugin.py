@@ -2735,6 +2735,9 @@ class ArcGISHubPlugin(DataPlugin):
             ),
         )
 
+        gallery_results = self._without_repeats(
+            gallery_results, layer_results
+        )
         city = self.plugin_config.city_name
         gallery_url = self.plugin_config.gallery_url
         records = [
@@ -2761,7 +2764,10 @@ class ArcGISHubPlugin(DataPlugin):
                     topic, limit, field_hits, inspected
                 )
             if any_gallery or any_layers:
-                gallery_results, layer_results = any_gallery, any_layers
+                gallery_results = self._without_repeats(
+                    any_gallery, any_layers
+                )
+                layer_results = any_layers
                 relaxed_words = words
                 records = [
                     self._item_record(i, "gallery")
@@ -2848,6 +2854,21 @@ class ArcGISHubPlugin(DataPlugin):
                 },
             )
         return text, structured
+
+    @staticmethod
+    def _without_repeats(
+        gallery: List[Dict[str, Any]], layers: List[Dict[str, Any]]
+    ) -> List[Dict[str, Any]]:
+        """``gallery`` minus the items the layer search also returned.
+
+        A gallery group can hold Feature Services (a Hub catalog does),
+        and the org-wide layer search then finds the same item. Listed
+        twice, one layer counted as two queryable layers and could set
+        off the ambiguity warning against itself. The layer-search copy
+        is the one kept: it is rendered in the QUERYABLE section.
+        """
+        seen = {i.get("id") for i in layers if i.get("id")}
+        return [i for i in gallery if i.get("id") not in seen]
 
     # ── find_gis_content: any-word retry ──────────────────────────────────
     #

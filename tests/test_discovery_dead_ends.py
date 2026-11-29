@@ -413,3 +413,31 @@ class TestWholeSpatialPageIsComplete:
         ExamplePlugin._mark_whole_page(counted, {"total_count": 9})
         assert counted["summary"]["total_count"] == 9
         assert counted["summary"]["complete"] is False
+
+
+class TestOneItemIsListedOnce:
+    """Seen on the Alaska Geoportal 2026-11-28: its gallery groups hold
+    Feature Services, so the layer search returned the same item and
+    one layer was reported as two queryable layers."""
+
+    @pytest.mark.asyncio
+    async def test_item_in_gallery_and_layers(self, plugin):
+        forest = _service("Forest_Operations", "1" * 32)
+        app = _service("Forest App", "2" * 32, type="Web Experience")
+        plugin._run_search = AsyncMock(
+            side_effect=[[forest, app], [dict(forest)]]
+        )
+        text, structured = await plugin._find_gis_content(
+            {"topic": "forest"}
+        )
+        _valid(ITEM_SEARCH, structured)
+        assert structured["summary"] == {"returned": 2, "queryable": 1}
+        ids = [i["item_id"] for i in structured["items"]]
+        assert sorted(ids) == ["1" * 32, "2" * 32]
+        by_id = {i["item_id"]: i for i in structured["items"]}
+        assert by_id["1" * 32]["source"] == "layers"
+        assert text.count("**Forest_Operations**") == 1
+        assert "AMBIGUITY WARNING" not in text
+        assert "multiple_queryable_layers" not in [
+            c["code"] for c in structured["caveats"]
+        ]

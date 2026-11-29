@@ -112,6 +112,11 @@ not format-clean.
 
 ## Releases
 
+**1.4.1** — `find_gis_content` lists an item once. A gallery group
+that holds Feature Services (a Hub catalog) returned the same item from
+the gallery search and the layer search, so one layer was counted as
+two queryable layers. The layer-search copy is kept.
+
 **1.4.0** — discovery answers that sent the model the wrong way, each
 seen on Anchorage GIS:
 

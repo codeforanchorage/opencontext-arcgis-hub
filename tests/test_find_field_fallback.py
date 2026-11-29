@@ -140,10 +140,8 @@ class TestFieldNameFallback:
             {"topic": "speed limit"}
         )
         assert "numViews" not in calls
-        assert {i["source"] for i in structured["items"]} == {
-            "gallery",
-            "layers",
-        }
+        # Both searches return the one item; it is listed once.
+        assert [i["source"] for i in structured["items"]] == ["layers"]
 
     @pytest.mark.asyncio
     async def test_unreadable_layers_fall_back_to_plain_no_results(
