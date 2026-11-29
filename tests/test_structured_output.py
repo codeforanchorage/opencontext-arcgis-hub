@@ -758,8 +758,8 @@ class TestItemSearchStructuredOutput:
             side_effect=[
                 [_item("Dashboard", "1" * 32)],
                 [
-                    _item("Feature Service", "2" * 32),
-                    _item("Map Service", "3" * 32),
+                    _item("Feature Service", "2" * 32, title="Parks"),
+                    _item("Map Service", "3" * 32, title="State_Parks"),
                     _item("Web Map", "4" * 32),
                 ],
             ]

@@ -212,6 +212,36 @@ class ArcGISHubPlugin(DataPlugin):
 
     ITEM_ID_RE = re.compile(r"^[0-9a-fA-F]{32}$")
 
+    @staticmethod
+    def _is_submission_only(item: Dict[str, Any]) -> bool:
+        """A Survey123 submission view: a Feature Service by type, but
+        its capabilities are "Create,Editing" with no Query, so every
+        query answers "This operation is not supported". The portal
+        marks these views with both type keywords below."""
+        keywords = item.get("typeKeywords")
+        if not isinstance(keywords, list):
+            return False
+        found = {str(k) for k in keywords}
+        return "Survey123" in found and "FieldworkerView" in found
+
+    def _is_queryable_item(self, item: Dict[str, Any]) -> bool:
+        return item.get(
+            "type"
+        ) in self.QUERYABLE_TYPES and not self._is_submission_only(item)
+
+    def _refuse_submission_only(
+        self, item: Dict[str, Any], item_id: str
+    ) -> None:
+        if self._is_submission_only(item):
+            raise ToolInputError(
+                f"Item '{item_id}' ({item.get('title') or 'untitled'}) "
+                f"is a Survey123 submission form: it accepts new "
+                f"responses but does not allow queries. Pick another "
+                f"layer; if the survey's results are published they are "
+                f"a separate item, which find_gis_content lists under "
+                f"the survey's title."
+            )
+
     def __init__(self, config: Dict[str, Any]) -> None:
         super().__init__(config)
         self.plugin_config: Optional[ArcGISHubPluginConfig] = None
@@ -644,14 +674,16 @@ class ArcGISHubPlugin(DataPlugin):
         lines += [
             f"**Portal Page:** {self._portal_home}/home/item.html?id={item_id}"
         ]
-        queryable = item_type in (
-            "Feature Service",
-            "Feature Layer",
-            "Map Service",
-            "Table",
-        )
+        queryable = self._is_queryable_item(item)
         lines += ["", "---"]
-        if queryable:
+        if self._is_submission_only(item):
+            lines += [
+                "**NOTE:** this is a Survey123 submission form. It "
+                "accepts new responses but does not allow queries, so "
+                "do not pass it to `query_data`. Use `find_gis_content` "
+                "to find a layer that holds the data."
+            ]
+        elif queryable:
             lines += [
                 "**NEXT STEPS:** this is a queryable layer. Use "
                 f"`query_data('{item_id}', limit=1)` to count records "
@@ -686,7 +718,7 @@ class ArcGISHubPlugin(DataPlugin):
             "item_id": item_id,
             "title": str(item.get("title") or "Untitled"),
             "type": str(item.get("type") or "Unknown"),
-            "queryable": item.get("type") in self.QUERYABLE_TYPES,
+            "queryable": self._is_queryable_item(item),
             "snippet": (str(item.get("snippet") or "")).strip() or None,
             "tags": self._str_list(item.get("tags")),
             "url": str(item["url"]) if item.get("url") else None,
@@ -741,7 +773,20 @@ class ArcGISHubPlugin(DataPlugin):
             }
         )
         caveats: List[Dict[str, Any]] = []
-        if not record["queryable"]:
+        if self._is_submission_only(item):
+            caveats.append(
+                {
+                    "code": "not_queryable",
+                    "message": (
+                        "This is a Survey123 submission form: it "
+                        "accepts new responses but does not allow "
+                        "queries. Do not pass it to query_data; use "
+                        "find_gis_content to find a layer that holds "
+                        "the data."
+                    ),
+                }
+            )
+        elif not record["queryable"]:
             caveats.append(
                 {
                     "code": "not_queryable",
@@ -756,9 +801,34 @@ class ArcGISHubPlugin(DataPlugin):
             )
         return {"item": record, "caveats": caveats}
 
-    @staticmethod
+    @classmethod
+    def _competing_layer_count(
+        cls, titles: List[str], topic: Optional[str]
+    ) -> int:
+        """How many queryable layers compete for ``topic``.
+
+        A layer competes when its TITLE carries a word of the topic
+        ("trails" -> ParksRec_Trails and NordicTrails). A search also
+        returns layers that mention the word only in a description or
+        a tag; those are not a second source for the same count, and
+        warning about them fired the ambiguity note on nearly every
+        search. With no topic every title counts.
+        """
+        tokens = cls._field_topic_tokens(topic or "")
+        if not tokens:
+            return len(titles)
+        count = 0
+        for title in titles:
+            hay = re.sub(r"[^a-z0-9]", "", str(title).lower())
+            if any(t in hay for t in tokens):
+                count += 1
+        return count
+
+    @classmethod
     def _item_list_caveats(
+        cls,
         records: List[Dict[str, Any]],
+        topic: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """The judgement calls the prose makes about an item list.
 
@@ -768,11 +838,14 @@ class ArcGISHubPlugin(DataPlugin):
         """
         caveats: List[Dict[str, Any]] = []
         queryable = sum(1 for r in records if r["queryable"])
-        if queryable >= 2:
+        competing = cls._competing_layer_count(
+            [r["title"] for r in records if r["queryable"]], topic
+        )
+        if competing >= 2:
             caveats.append(
                 {
                     "code": "multiple_queryable_layers",
-                    "count": queryable,
+                    "count": competing,
                     "message": (
                         "Multiple queryable layers match. They may be "
                         "maintained by different agencies (municipal vs "
@@ -794,7 +867,8 @@ class ArcGISHubPlugin(DataPlugin):
                     "count": other,
                     "message": (
                         "Items with queryable=false are web maps, apps, "
-                        "viewers or downloadable files. They cannot be "
+                        "viewers, downloadable files or survey "
+                        "submission forms. They cannot be "
                         "passed to query_data for counts or lists; use "
                         "get_item_details or find_gis_content to reach "
                         "the underlying Feature Service."
@@ -812,9 +886,11 @@ class ArcGISHubPlugin(DataPlugin):
         layer_type: Optional[str] = None,
         no_results_message: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Assemble an ITEM_SEARCH_OUTPUT_SCHEMA payload."""
+        """Assemble an ITEM_SEARCH_OUTPUT_SCHEMA payload. ``text`` is
+        the search topic; it also decides which layers count as
+        competing for the ambiguity caveat."""
         if records:
-            caveats = self._item_list_caveats(records)
+            caveats = self._item_list_caveats(records, text)
         else:
             caveats = [
                 {
@@ -835,6 +911,27 @@ class ArcGISHubPlugin(DataPlugin):
             "items": records,
             "caveats": caveats,
         }
+
+    @staticmethod
+    def _mark_whole_page(
+        structured: Dict[str, Any], overflow: Dict[str, Any]
+    ) -> None:
+        """A spatial page that was not cut short is the whole answer.
+
+        The spatial tools count separately only when a page comes back
+        full, so the ordinary answer reached the summary as
+        ``total_count: null, complete: false`` -- which reads as "there
+        may be more" for a one-row point lookup. When nothing says the
+        page was cut, the rows returned are the total.
+        """
+        if overflow.get("total_count") is not None or overflow.get(
+            "limit_reached"
+        ):
+            return
+        summary = structured.get("summary")
+        if isinstance(summary, dict) and not summary.get("truncated"):
+            summary["total_count"] = summary.get("returned")
+            summary["complete"] = True
 
     @staticmethod
     def _field_record(field: Dict[str, Any]) -> Dict[str, Any]:
@@ -1568,6 +1665,13 @@ class ArcGISHubPlugin(DataPlugin):
         item_arg = (
             f"item_id='{resource_id}'" if resource_id else "item_id=<id>"
         )
+        if "This operation is not supported" in full:
+            return (
+                "This service does not allow queries (its capabilities "
+                "leave out Query; a survey submission form is the usual "
+                "case). Pick a different layer with find_gis_content. "
+                f"(Underlying error: {full})"
+            )
         # Case A: ArcGIS named the bad field (WHERE-clause case).
         m = re.search(
             r"[Ii]nvalid\s+field\s*:\s*([A-Za-z0-9_]+)", full
@@ -1763,6 +1867,7 @@ class ArcGISHubPlugin(DataPlugin):
             raise ToolInputError(
                 self._not_queryable_message(resource_id, item_type)
             )
+        self._refuse_submission_only(item, resource_id)
 
         where_clause = filters.get("where", "1=1") if filters else "1=1"
         where_clause = WhereValidator.validate(where_clause)
@@ -1882,6 +1987,7 @@ class ArcGISHubPlugin(DataPlugin):
             raise ToolInputError(
                 self._not_queryable_message(resource_id, item_type)
             )
+        self._refuse_submission_only(item, resource_id)
 
         raw_where = (filters or {}).get("where", "1=1")
         raw_out_fields = (filters or {}).get("out_fields", "*")
@@ -2213,6 +2319,7 @@ class ArcGISHubPlugin(DataPlugin):
             raise ToolInputError(
                 self._not_queryable_message(resource_id, item_type)
             )
+        self._refuse_submission_only(item, resource_id)
 
         target_url = self._ensure_layer_url(target_url)
         self._validate_service_url(target_url)
@@ -2634,14 +2741,34 @@ class ArcGISHubPlugin(DataPlugin):
             self._item_record(i, "gallery") for i in gallery_results
         ] + [self._item_record(i, "layers") for i in layer_results]
 
+        relaxed_words: List[str] = []
         if not gallery_results and not layer_results:
-            field_hits, inspected = await self._field_name_fallback(
-                topic, limit
+            # Nothing matches ALL the words. Two more tries, run
+            # together: the topic as a field name, and the items that
+            # match ANY of the words. A field match is the more exact
+            # answer ("speed OR limit" finds unrelated layers), so it
+            # wins when both come back.
+            words = self._relaxed_topic_words(topic)
+            (field_hits, inspected), any_gallery, any_layers = (
+                await asyncio.gather(
+                    self._field_name_fallback(topic, limit),
+                    self._search_any_word(words, limit, gallery=True),
+                    self._search_any_word(words, limit, gallery=False),
+                )
             )
             if field_hits:
                 return self._field_fallback_result(
                     topic, limit, field_hits, inspected
                 )
+            if any_gallery or any_layers:
+                gallery_results, layer_results = any_gallery, any_layers
+                relaxed_words = words
+                records = [
+                    self._item_record(i, "gallery")
+                    for i in gallery_results
+                ] + [self._item_record(i, "layers") for i in layer_results]
+
+        if not gallery_results and not layer_results:
             retry = (
                 "Retry with a broader, simpler keyword. Strip "
                 "qualifiers like 'parcels', 'data', 'boundaries', "
@@ -2672,6 +2799,15 @@ class ArcGISHubPlugin(DataPlugin):
             )
 
         text = f"## {city} GIS Content: '{topic}'\n\n"
+        relaxed_note = ""
+        if relaxed_words:
+            relaxed_note = (
+                f"No item matches all the words of '{topic}'. These "
+                f"match at least one of: {', '.join(relaxed_words)}. "
+                f"Check each title before using one: some share only "
+                f"a word with the topic."
+            )
+            text += f"> **PARTIAL MATCH:** {relaxed_note}\n\n"
         if gallery_results:
             text += (
                 f"### {self.TEXT['gallery_section_title']} "
@@ -2681,7 +2817,7 @@ class ArcGISHubPlugin(DataPlugin):
             for item in gallery_results:
                 text += self._format_summary(item)
         if layer_results:
-            text += self._format_layer_section(layer_results)
+            text += self._format_layer_section(layer_results, topic)
         text += (
             "\n---\n"
             "**NEXT STEPS** (pick based on the user's question):\n"
@@ -2699,9 +2835,67 @@ class ArcGISHubPlugin(DataPlugin):
             "downloadable files (not directly queryable).\n"
             f"_Full gallery: {gallery_url}_"
         )
-        return text, self._item_search_result(
+        structured = self._item_search_result(
             records, text=topic, limit=limit
         )
+        if relaxed_note:
+            structured["caveats"].insert(
+                0,
+                {
+                    "code": "matched_any_word",
+                    "count": len(records),
+                    "message": relaxed_note,
+                },
+            )
+        return text, structured
+
+    # ── find_gis_content: any-word retry ──────────────────────────────────
+    #
+    # The portal search requires every word of the topic. "snow plow
+    # routes" found nothing while "plow" alone finds the route layer,
+    # and the model reported the data as missing. When the all-words
+    # search is empty and the topic has several words, search again for
+    # items matching any of them and say that is what happened.
+
+    _RELAXED_STOPWORDS = frozenset(
+        {"and", "or", "not", "the", "for", "from", "with", "all"}
+    )
+
+    @classmethod
+    def _relaxed_topic_words(cls, topic: str) -> List[str]:
+        """The topic's distinct words for an any-word search; [] when
+        there are fewer than two (nothing to relax)."""
+        words: List[str] = []
+        for word in re.findall(r"[A-Za-z0-9]+", topic):
+            low = word.lower()
+            if (
+                len(low) >= 3
+                and low not in cls._RELAXED_STOPWORDS
+                and low not in words
+            ):
+                words.append(low)
+        return words if len(words) >= 2 else []
+
+    async def _search_any_word(
+        self, words: List[str], limit: int, *, gallery: bool
+    ) -> List[Dict[str, Any]]:
+        """Items matching any of ``words``. Best-effort: a failure here
+        leaves the plain "nothing found" answer."""
+        if not words:
+            return []
+        query = " OR ".join(words)
+        try:
+            if gallery:
+                return await self._search_gallery(query, limit)
+            return await self._search_org_layers(
+                query, self.LAYER_TYPES + self.DATA_TYPES, limit
+            )
+        except Exception as exc:
+            logger.info(
+                "find_gis_content any-word retry failed: %s",
+                type(exc).__name__,
+            )
+            return []
 
     # ── find_gis_content: field-name fallback ─────────────────────────────
     #
@@ -2749,16 +2943,18 @@ class ArcGISHubPlugin(DataPlugin):
         Returns ``(hits, services_inspected)``. Each hit is
         ``{"item": <portal item>, "fields": [{"name", "alias",
         "layer_index", "layer_name"}]}``, in most-viewed order. A field
-        matches when EVERY topic word appears in its name or alias. Any
+        matches when EVERY topic word appears in its name or alias. A
         failure yields ``([], 0)``: this is a best-effort extra on an
-        answer that is otherwise "nothing found".
+        answer that is otherwise "nothing found". When the time limit
+        ends the scan, the layers already read are still returned.
         """
         tokens = self._field_topic_tokens(topic)
         if not tokens or self.FIELD_FALLBACK_SERVICES <= 0:
             return [], 0
+        partial: Dict[str, Any] = {"hits": {}, "inspected": 0}
         try:
             return await asyncio.wait_for(
-                self._field_name_fallback_scan(tokens, limit),
+                self._field_name_fallback_scan(tokens, limit, partial),
                 timeout=self.FIELD_FALLBACK_TIMEOUT_S,
             )
         except Exception as exc:
@@ -2766,10 +2962,16 @@ class ArcGISHubPlugin(DataPlugin):
                 "find_gis_content field-name fallback gave up: %s",
                 type(exc).__name__,
             )
+            found = [partial["hits"][k] for k in sorted(partial["hits"])]
+            if found:
+                return found[: max(limit, 1)], partial["inspected"]
             return [], 0
 
     async def _field_name_fallback_scan(
-        self, tokens: List[str], limit: int
+        self,
+        tokens: List[str],
+        limit: int,
+        partial: Optional[Dict[str, Any]] = None,
     ) -> Tuple[List[Dict[str, Any]], int]:
         candidates = await self._search_org_layers(
             "",
@@ -2833,7 +3035,21 @@ class ArcGISHubPlugin(DataPlugin):
             ]
             return {"item": item, "fields": fields} if fields else None
 
-        scanned = await asyncio.gather(*[_scan(c) for c in candidates])
+        async def _scan_keeping(
+            rank: int, item: Dict[str, Any]
+        ) -> Optional[Dict[str, Any]]:
+            hit = await _scan(item)
+            if partial is not None:
+                # Recorded as each layer finishes, so a scan cut off by
+                # the time limit still reports what it had read.
+                partial["inspected"] += 1
+                if hit is not None:
+                    partial["hits"][rank] = hit
+            return hit
+
+        scanned = await asyncio.gather(
+            *[_scan_keeping(i, c) for i, c in enumerate(candidates)]
+        )
         hits = [h for h in scanned if h is not None]
         return hits[: max(limit, 1)], len(candidates)
 
@@ -2903,7 +3119,9 @@ class ArcGISHubPlugin(DataPlugin):
         return text, structured
 
     def _format_layer_section(
-        self, layer_results: List[Dict[str, Any]]
+        self,
+        layer_results: List[Dict[str, Any]],
+        topic: Optional[str] = None,
     ) -> str:
         """Render the spatial-layers block, split queryable vs other.
 
@@ -2915,7 +3133,7 @@ class ArcGISHubPlugin(DataPlugin):
         """
         queryable, other = [], []
         for item in layer_results:
-            if item.get("type") in self.QUERYABLE_TYPES:
+            if self._is_queryable_item(item):
                 queryable.append(item)
             else:
                 other.append(item)
@@ -2931,7 +3149,10 @@ class ArcGISHubPlugin(DataPlugin):
                 f"_Use these directly with `query_data`, "
                 f"`get_layer_schema`, `spatial_query_*`._\n"
             )
-            if len(queryable) >= 2:
+            competing = self._competing_layer_count(
+                [str(i.get("title") or "") for i in queryable], topic
+            )
+            if competing >= 2:
                 text += self.TEXT["ambiguity_warning"]
             else:
                 text += "\n"
@@ -3033,7 +3254,7 @@ class ArcGISHubPlugin(DataPlugin):
             f"## {city} Spatial Layers: '{query}' "
             f"({len(results)} results)\n\n"
         )
-        text += self._format_layer_section(results)
+        text += self._format_layer_section(results, query)
         text += (
             "\n---\n"
             "**NEXT STEPS:** `query_data(item_id, limit=1)` to count "
@@ -4637,6 +4858,7 @@ class ArcGISHubPlugin(DataPlugin):
             raise ToolInputError(
                 f"Item type '{item_type}' is not queryable."
             )
+        self._refuse_submission_only(item, item_id)
         url = self._ensure_layer_url(url)
         self._validate_service_url(url)
         return url
@@ -10071,6 +10293,7 @@ class ArcGISHubPlugin(DataPlugin):
                             "out_fields": arguments.get("out_fields"),
                         }
                     )
+                    self._mark_whole_page(structured, overflow)
                 text = self._apply_result_banner(item_id, text, structured)
 
             elif tool_name == "spatial_query_polygon":
@@ -10169,6 +10392,7 @@ class ArcGISHubPlugin(DataPlugin):
                             "out_fields": arguments.get("out_fields"),
                         }
                     )
+                    self._mark_whole_page(structured, overflow)
                 text = self._apply_result_banner(item_id, text, structured)
 
             elif tool_name == "aggregate_by_polygon":

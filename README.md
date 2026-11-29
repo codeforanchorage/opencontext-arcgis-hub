@@ -112,6 +112,27 @@ not format-clean.
 
 ## Releases
 
+**1.4.0** — discovery answers that sent the model the wrong way, each
+seen on Anchorage GIS:
+
+- A Survey123 submission form (type keywords `Survey123` and
+  `FieldworkerView`) is a Feature Service that allows no queries. It is
+  now listed with `queryable: false`, and a query on one is refused
+  with the reason before any request is sent. An upstream "This
+  operation is not supported" error is explained the same way.
+- `find_gis_content` retries a multi-word topic that matched nothing as
+  an any-word search ("snow plow routes" found nothing; "plow" finds
+  the layer). The result opens with a PARTIAL MATCH line and a
+  `matched_any_word` caveat. A field-name match still wins.
+- The field-name scan returns the layers it had read when its time
+  limit ends, instead of nothing.
+- The ambiguity warning (`multiple_queryable_layers`) counts only
+  queryable layers whose title carries a word of the topic. It fired
+  on nearly every search.
+- `spatial_query_point` and `spatial_query_polygon` report
+  `total_count` and `complete: true` when the page was not cut. They
+  reported `total_count: null, complete: false` for a one-row answer.
+
 **1.3.3** — the refusal for a service URL in another ArcGIS Online
 tenant names the configured org id as written in the config, not
 lowercased. Message text only; the match is unchanged.

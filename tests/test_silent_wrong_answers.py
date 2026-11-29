@@ -134,7 +134,11 @@ class TestSpatialQueriesSayWhenTheyAreCut:
         s = result.structured_content
         assert plugin._send.call_count == 1
         assert s["summary"]["truncated"] is False
-        assert s["summary"]["total_count"] is None
+        # A page that was not cut is the whole answer, and says so
+        # without a count request: total_count used to be null here
+        # and complete false, which read as "there may be more".
+        assert s["summary"]["total_count"] == 2
+        assert s["summary"]["complete"] is True
         assert s["caveats"] == []
 
     @pytest.mark.asyncio
