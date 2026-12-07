@@ -4310,6 +4310,50 @@ class ArcGISHubPlugin(DataPlugin):
         except Exception:
             return None
 
+    async def _source_extent_filter(
+        self, layer_url: str, where: str
+    ) -> Optional[Dict[str, str]]:
+        """Query parameters selecting what intersects the bounding box
+        of the features matching ``where``, or None when the box is not
+        known (the service cannot return an extent, or the call failed).
+
+        Best-effort: None only means "read the whole layer"."""
+        try:
+            resp = await self._send(
+                "get",
+                f"{layer_url}/query",
+                params={
+                    "where": where,
+                    "returnExtentOnly": "true",
+                    "outSR": "4326",
+                    "f": "json",
+                },
+            )
+            resp.raise_for_status()
+            extent = resp.json().get("extent") or {}
+            box = [
+                float(extent[k]) for k in ("xmin", "ymin", "xmax", "ymax")
+            ]
+        except Exception:
+            return None
+        if not all(math.isfinite(v) for v in box):
+            return None
+        xmin, ymin, xmax, ymax = box
+        if not (
+            -180 <= xmin <= xmax <= 180 and -90 <= ymin <= ymax <= 90
+        ):
+            return None
+        pad = self.SPANNING_EXTENT_PAD_DEG
+        return {
+            "geometry": (
+                f"{xmin - pad:.7f},{ymin - pad:.7f},"
+                f"{xmax + pad:.7f},{ymax + pad:.7f}"
+            ),
+            "geometryType": "esriGeometryEnvelope",
+            "inSR": "4326",
+            "spatialRel": "esriSpatialRelIntersects",
+        }
+
     async def _safe_layer_meta(
         self, item_id: str, layer_index: Optional[int] = None
     ) -> Dict[str, Any]:
@@ -4468,9 +4512,17 @@ class ArcGISHubPlugin(DataPlugin):
     # higher than AGG_SOURCE_LIMIT because the spanning analysis only
     # returns the qualifying subset (typically << source size); the
     # classification cap is higher than expected zoning/floodplain/council
-    # polygon counts so a real layer never silently truncates.
+    # polygon counts so a real layer never silently truncates. It was
+    # 1000 until Anchorage's zoning layer was found to hold 1,703
+    # polygons: the tool read an arbitrary 1,000 of them and reported a
+    # parcel lying wholly in PR as spanning its two neighbours. Only the
+    # polygons inside the source features' extent are read (see
+    # _source_extent_filter), so a narrowed source rarely comes near it.
     SPANNING_SOURCE_LIMIT = 5000
-    SPANNING_CLASSIFICATION_LIMIT = 1000
+    SPANNING_CLASSIFICATION_LIMIT = 5000
+    # Padding around the source extent, in degrees (about 30-55 m), so a
+    # classification polygon lying along the extent's edge is still read.
+    SPANNING_EXTENT_PAD_DEG = 0.0005
 
     # Concurrency cap for per-classification spatial queries. The portal
     # tolerates polite bursts; a hard cap keeps the spanning tool from
@@ -7498,7 +7550,7 @@ class ArcGISHubPlugin(DataPlugin):
                 f"property-information layer). Confirm with "
                 f"`get_layer_schema` that the layer has a "
                 f"`GeneralizedZone` or `ZONING_DESIGNATIONS` field "
-                f"and only ~1,000 polygons total."
+                f"and a few thousand polygons at most."
             )
 
         # Source layer must have a user-facing identifier field, OR
@@ -7609,12 +7661,39 @@ class ArcGISHubPlugin(DataPlugin):
                 ],
             }
 
+        # Read only the classification polygons that can touch a source
+        # feature: those intersecting the source features' bounding box.
+        # One parcel then needs a handful of zoning polygons instead of
+        # the whole layer, which is both faster and keeps a large layer
+        # under the cap.
+        extent_filter = await self._source_extent_filter(
+            source_url, source_where
+        )
+        # One more than the cap, so "more polygons than the cap" is
+        # known exactly instead of guessed from a nearly full fetch.
         cls_polys = await self._paged_geojson_fetch(
             classification_url,
             where=classification_where,
             out_fields=classification_field,
-            limit=self.SPANNING_CLASSIFICATION_LIMIT,
+            limit=self.SPANNING_CLASSIFICATION_LIMIT + 1,
+            extra_params=extent_filter,
         )
+        if not cls_polys and extent_filter:
+            # Polygons match classification_where, just none near the
+            # source features: every source feature touches 0 values.
+            # Only an empty whole-layer read means the WHERE is wrong.
+            cls_total = await self._get_record_count(
+                classification_url, classification_where
+            )
+            if cls_total != 0:
+                raise ToolInputError(
+                    f"no classification polygon matching "
+                    f"classification_where ({classification_where!r}) "
+                    f"lies within the area of the source features, so "
+                    f"no source feature touches any value. Check that "
+                    f"the two layers cover the same area, or widen "
+                    f"classification_where."
+                )
         if not cls_polys:
             raise ToolInputError(
                 f"classification_where ({classification_where!r}) "
@@ -7622,14 +7701,11 @@ class ArcGISHubPlugin(DataPlugin):
                 f"Verify with `query_data(item_id="
                 f"'{classification_item_id}', limit=1)`."
             )
-        # Detect cap-hit. The fetch tops out at SPANNING_CLASSIFICATION
-        # _LIMIT -- anything >= 95% of cap probably means there are more
-        # polygons than we sampled, and the spatial join is operating
-        # on a partial view. Surface this so the model knows results
-        # are not exhaustive.
-        cls_cap_hit = (
-            len(cls_polys) >= 0.95 * self.SPANNING_CLASSIFICATION_LIMIT
-        )
+        # More polygons than the cap: the join would run on an arbitrary
+        # part of them. Surface this so the model knows results are not
+        # exhaustive.
+        cls_cap_hit = len(cls_polys) > self.SPANNING_CLASSIFICATION_LIMIT
+        cls_polys = cls_polys[: self.SPANNING_CLASSIFICATION_LIMIT]
 
         # Drop polygons whose classification value is NULL -- they would
         # falsely contribute "no value" as a distinct classification.
@@ -10288,7 +10364,8 @@ class ArcGISHubPlugin(DataPlugin):
                     f"needed. Pre-flight with `get_layer_schema` and "
                     f"`get_distinct_values` on the classification "
                     f"layer to confirm the field. Caps: source <= "
-                    f"5000 matches, classification <= 1000 polygons."
+                    f"5000 matches, classification <= 5000 polygons "
+                    f"within the area of the source features."
                 ),
                 input_schema={
                     "type": "object",

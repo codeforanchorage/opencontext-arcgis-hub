@@ -97,7 +97,10 @@ async def _run_spanning(plugin, source_meta, attr_rows, args=None, oid=778):
         return resp
 
     async def fake_get(url, params=None, **kw):
-        gets.append(dict(params or {}))
+        # The source-extent lookup is not one of the attribute fetches
+        # these tests count.
+        if not (params or {}).get("returnExtentOnly"):
+            gets.append(dict(params or {}))
         resp = Mock()
         resp.status_code = 200
         resp.raise_for_status = Mock()

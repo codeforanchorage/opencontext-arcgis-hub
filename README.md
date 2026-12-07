@@ -112,6 +112,17 @@ not format-clean.
 
 ## Releases
 
+**1.5.1** — `find_features_spanning_classifications` read an arbitrary
+1,000 polygons of the classification layer. Anchorage's zoning layer
+has 1,703, so a parcel whose own zone was not among the 1,000 matched
+no value, or only its neighbours': on one 746-parcel neighbourhood, 7
+parcels came back with no zone at all. The tool now reads only the
+classification polygons inside the bounding box of the source features
+(30 polygons for that neighbourhood, and 2.4 s instead of 8.6 s), the
+cap is 5,000, and "more polygons than the cap" is known exactly instead
+of guessed from a nearly full fetch. A service that cannot return an
+extent is read whole, as before.
+
 **1.5.0** — from a review of two weeks of production use of Anchorage
 GIS (2026-12-07):
 
