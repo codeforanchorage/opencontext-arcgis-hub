@@ -112,6 +112,35 @@ not format-clean.
 
 ## Releases
 
+**1.5.0** — from a review of two weeks of production use of Anchorage
+GIS (2026-12-07):
+
+- `layer_index` on `query_data`, `spatial_query_point`,
+  `spatial_query_polygon` and `get_distinct_values`. They read layer 0
+  of a service and nothing could point them elsewhere, so a schools
+  service answered with its school points and its three attendance-area
+  layers were unreachable. A call that defaults to layer 0 of a service
+  holding several layers now carries an `other_layers` caveat naming
+  them; an index the service lacks is refused with the list.
+- `layer_reloading` caveat. A hosted layer answers queries while its
+  publisher reloads it: an address layer reported 36,000 of 129,700
+  rows and "no records" for streets that exist. A layer whose
+  `schemaLastEditDate` is under 30 minutes old now says so on those
+  four tools, and an empty result re-reads the layer's metadata rather
+  than trust a cached copy from before the reload.
+- `query_data`: when the count request fails and the page is full, the
+  result is marked truncated (`limit_reached`). It read as the whole
+  set.
+- `query_data` on an item with no service URL (a Web Map) returns the
+  not-queryable message; it raised an AttributeError.
+- `filter_by_polygon` and `find_features_spanning_classifications`
+  count a line or polygon as in an area only where it reaches more than
+  8 m inside it (`EDGE_TOLERANCE_M`, `edge_tolerance` caveat). With a
+  plain Intersects test, on areas simplified to about 5.5 m, a parcel
+  sharing an edge with the next zone was in both: 62 of 349 parcels in
+  a live sample. Point layers and `spatial_query_polygon` itself are
+  unchanged.
+
 **1.4.1** — `find_gis_content` lists an item once. A gallery group
 that holds Feature Services (a Hub catalog) returned the same item from
 the gallery search and the layer search, so one layer was counted as

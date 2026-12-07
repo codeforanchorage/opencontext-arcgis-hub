@@ -1841,6 +1841,7 @@ class ArcGISHubPlugin(DataPlugin):
         filters: Optional[Dict[str, Any]] = None,
         limit: int = 100,
         return_geometry: bool = False,
+        layer_index: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
         """Query records from a Feature Service by item ID.
 
@@ -1877,8 +1878,10 @@ class ArcGISHubPlugin(DataPlugin):
             filters.get("order_by") or "" if filters else ""
         )
 
-        service_url = self._ensure_layer_url(service_url)
+        service_url = self._layer_url(service_url, layer_index)
         self._validate_service_url(service_url)
+        if layer_index is not None:
+            await self._require_layer(service_url)
         query_url = f"{service_url}/query"
 
         max_records = (
@@ -1959,6 +1962,7 @@ class ArcGISHubPlugin(DataPlugin):
         filters: Optional[Dict[str, Any]] = None,
         limit: int = 10,
         info: Optional[Dict[str, Any]] = None,
+        layer_index: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
         """Find polygon features in a Feature Service that contain a point.
 
@@ -1994,8 +1998,10 @@ class ArcGISHubPlugin(DataPlugin):
         where_clause = WhereValidator.validate(raw_where)
         out_fields = OutFieldsValidator.validate(raw_out_fields)
 
-        service_url = self._ensure_layer_url(service_url)
+        service_url = self._layer_url(service_url, layer_index)
         self._validate_service_url(service_url)
+        if layer_index is not None:
+            await self._require_layer(service_url)
 
         # Pre-check: layer must be polygon-type for point-in-polygon
         # to make sense. Fail loudly rather than silently returning
@@ -2009,6 +2015,7 @@ class ArcGISHubPlugin(DataPlugin):
             raise ToolInputError(
                 f"spatial_query_point requires a polygon layer "
                 f"(layer geometryType is {geom_type or 'unknown'!r})"
+                + await self._other_layers_hint(service_url)
             )
 
         query_url = f"{service_url}/query"
@@ -2222,6 +2229,8 @@ class ArcGISHubPlugin(DataPlugin):
         distance: Optional[float] = None,
         units: str = "meters",
         info: Optional[Dict[str, Any]] = None,
+        layer_index: Optional[int] = None,
+        edge_tolerance: bool = False,
     ) -> List[Dict[str, Any]]:
         """Find features in a target layer that spatially relate to a polygon filter.
 
@@ -2321,8 +2330,21 @@ class ArcGISHubPlugin(DataPlugin):
             )
         self._refuse_submission_only(item, resource_id)
 
-        target_url = self._ensure_layer_url(target_url)
+        target_url = self._layer_url(target_url, layer_index)
         self._validate_service_url(target_url)
+        if layer_index is not None:
+            await self._require_layer(target_url)
+        if edge_tolerance and buffer_distance is None:
+            tolerance = await self._edge_tolerance_for(target_url)
+            inset = (
+                self._inset_esri_rings(esri_filter.get("rings"), tolerance)
+                if tolerance
+                else None
+            )
+            if inset:
+                esri_filter = {**esri_filter, "rings": inset}
+                if info is not None:
+                    info["edge_tolerance_m"] = tolerance
 
         raw_where = (filters or {}).get("where", "1=1")
         raw_out_fields = (filters or {}).get("out_fields", "*")
@@ -2586,6 +2608,116 @@ class ArcGISHubPlugin(DataPlugin):
             ring.append(list(ring[0]))
             out.append(ring)
         return out or None
+
+    # How far inside a polygon a line or polygon must reach to count as
+    # in it, for the tools that ask "which features are in / span these
+    # areas". With a plain Intersects test a parcel that only SHARES AN
+    # EDGE with the next zone is in both, and the polygons these tools
+    # send are simplified by ~5.5 m first, which moves the edge again:
+    # measured on 8 Anchorage zoning polygons, 62 of 349 "intersecting"
+    # parcels (18%) overlapped the zone by under 0.1% of their own area
+    # and were reported as split-zoned. 8 m clears the simplification
+    # and a survey-grade sliver; a feature whose only presence in an
+    # area is a strip narrower than that is treated as a neighbour.
+    EDGE_TOLERANCE_M = 8.0
+    _POINT_GEOMETRY_TYPES = frozenset(
+        {"esriGeometryPoint", "esriGeometryMultipoint"}
+    )
+
+    @classmethod
+    def _inset_esri_rings(
+        cls, rings: List[Any], meters: float
+    ) -> Optional[List[List[List[float]]]]:
+        """Lon/lat rings shrunk inward by ``meters``.
+
+        Returns Esri-oriented rings, or None when nothing is left (a
+        polygon narrower than twice the distance) or the input cannot
+        be offset -- callers then keep the rings they had.
+        """
+        pts = [
+            pt
+            for ring in rings or []
+            if isinstance(ring, list)
+            for pt in ring
+            if isinstance(pt, (list, tuple)) and len(pt) >= 2
+        ]
+        if not pts or meters <= 0:
+            return None
+        lat0 = sum(pt[1] for pt in pts) / len(pts)
+        # Local metres per degree, in centimetre integer units.
+        kx = 111320.0 * max(math.cos(math.radians(lat0)), 0.01) * 100.0
+        ky = 110574.0 * 100.0
+        paths = []
+        for ring in rings:
+            if not isinstance(ring, list):
+                continue
+            path = [
+                (int(round(pt[0] * kx)), int(round(pt[1] * ky)))
+                for pt in ring
+                if isinstance(pt, (list, tuple)) and len(pt) >= 2
+            ]
+            if len(path) > 1 and path[0] == path[-1]:
+                path.pop()
+            if len(path) >= 3:
+                paths.append(path)
+        if not paths:
+            return None
+        try:
+            # Union first: it yields consistently wound exteriors and
+            # holes, which the offsetter needs to know in from out.
+            pc = pyclipper.Pyclipper()
+            pc.AddPaths(paths, pyclipper.PT_SUBJECT, True)
+            clean = pc.Execute(
+                pyclipper.CT_UNION,
+                pyclipper.PFT_NONZERO,
+                pyclipper.PFT_NONZERO,
+            )
+            if not clean:
+                return None
+            po = pyclipper.PyclipperOffset()
+            po.AddPaths(
+                clean, pyclipper.JT_MITER, pyclipper.ET_CLOSEDPOLYGON
+            )
+            solution = po.Execute(-meters * 100.0)
+        except pyclipper.ClipperException:
+            return None
+        out: List[List[List[float]]] = []
+        for path in solution:
+            if len(path) < 3:
+                continue
+            ring = [[x / kx, y / ky] for x, y in reversed(path)]
+            ring.append(list(ring[0]))
+            out.append(ring)
+        return out or None
+
+    async def _edge_tolerance_for(self, layer_url: str) -> float:
+        """EDGE_TOLERANCE_M for a line or polygon layer, 0 for points
+        (a point is in or out; shrinking the area would drop real ones)
+        and 0 when the layer's geometry type cannot be read."""
+        try:
+            return self._edge_tolerance_of(
+                await self._get_meta_json(layer_url)
+            )
+        except Exception:
+            return 0.0
+
+    def _edge_tolerance_of(self, layer_meta: Any) -> float:
+        geom_type = (layer_meta or {}).get("geometryType")
+        if not geom_type or geom_type in self._POINT_GEOMETRY_TYPES:
+            return 0.0
+        return self.EDGE_TOLERANCE_M
+
+    def _edge_tolerance_caveat(self, meters: float) -> Dict[str, Any]:
+        return {
+            "code": "edge_tolerance",
+            "message": (
+                f"A feature counts as in an area only where it reaches "
+                f"more than about {meters:g} m inside it. Features that "
+                f"merely share a boundary with the area, or overlap it "
+                f"by a narrower strip, are treated as neighbours and "
+                f"left out."
+            ),
+        }
 
     async def _fetch_filter_polygon(
         self, filter_item_id: str, filter_where: str
@@ -3117,7 +3249,9 @@ class ArcGISHubPlugin(DataPlugin):
             "---\n"
             "**NEXT STEP:** `get_layer_schema(item_id)` to confirm the "
             "field, then `query_data(item_id, where=..., "
-            "out_fields=...)`.\n"
+            "out_fields=...)`. For a field marked '(layer N: ...)' "
+            "pass `layer_index=N` to both: without it they read "
+            "layer 0.\n"
             f"{scope}"
         )
         structured = self._item_search_result(
@@ -3768,7 +3902,9 @@ class ArcGISHubPlugin(DataPlugin):
             )
         text += (
             "_Use `get_layer_schema` with an item_id to see the "
-            "complete field list._"
+            "complete field list. For a match marked '(layer N)', pass "
+            "`layer_index=N` to get_layer_schema, query_data and the "
+            "other data tools: without it they read layer 0._"
         )
         return text + partial_note, _structured(matches, failed, caveats)
 
@@ -3884,10 +4020,228 @@ class ArcGISHubPlugin(DataPlugin):
     @staticmethod
     def _ensure_layer_url(service_url: str) -> str:
         """Append /0 if URL points at a FeatureServer/MapServer root."""
-        stripped = service_url.rstrip("/")
+        # `or ""`: a Web Map's portal record carries "url": null, and
+        # .rstrip on None reached the caller as "'NoneType' object has
+        # no attribute 'rstrip'" instead of the not-queryable message.
+        stripped = (service_url or "").rstrip("/")
         if re.search(r"/(FeatureServer|MapServer)$", stripped, re.IGNORECASE):
             return f"{stripped}/0"
         return stripped
+
+    @classmethod
+    def _layer_url(
+        cls, service_url: Optional[str], layer_index: Optional[int] = None
+    ) -> str:
+        """The URL of one layer of a service.
+
+        With no ``layer_index`` this is ``_ensure_layer_url`` (layer 0
+        of a service root, or the layer the URL already names). With
+        one, it is that layer of the same service.
+        """
+        if layer_index is None:
+            return cls._ensure_layer_url(service_url or "")
+        root = re.sub(r"/\d+$", "", (service_url or "").rstrip("/"))
+        return f"{root}/{int(layer_index)}" if root else ""
+
+    def _layer_index_arg(self, args: Dict[str, Any]) -> Optional[int]:
+        """``layer_index`` when the caller gave one, else None."""
+        if args.get("layer_index") is None:
+            return None
+        return self._int_arg(args, "layer_index", 0)
+
+    @staticmethod
+    def _service_entries(root: Any) -> List[Tuple[int, str]]:
+        """(id, name) of every layer and table a service root lists."""
+        return [
+            (e["id"], str(e.get("name", "?")))
+            for e in ((root or {}).get("layers") or [])
+            + ((root or {}).get("tables") or [])
+            if isinstance(e, dict) and isinstance(e.get("id"), int)
+        ]
+
+    async def _require_layer(self, layer_url: str) -> None:
+        """Refuse a ``layer_index`` the service does not have, naming
+        the ones it does. Silent when the service root cannot be read:
+        the query that follows then speaks for itself."""
+        m = re.search(r"^(.*)/(\d+)$", layer_url)
+        if not m:
+            return
+        try:
+            entries = self._service_entries(
+                await self._get_meta_json(m.group(1))
+            )
+        except Exception:
+            return
+        if entries and int(m.group(2)) not in {i for i, _ in entries}:
+            listing = ", ".join(f"{i} ({n})" for i, n in entries[:40])
+            raise ToolInputError(
+                f"layer_index {m.group(2)} does not exist on this "
+                f"service. Available layer_index values: {listing}."
+            )
+
+    async def _layer_notes(
+        self,
+        item_id: str,
+        layer_index: Optional[int],
+        empty: bool = False,
+    ) -> List[Dict[str, Any]]:
+        """Caveats about WHICH layer a data tool just read. Best-effort.
+
+        * ``other_layers``: the data tools read layer 0 of a service
+          unless told otherwise. A service often holds several layers (a
+          schools service: the school points, then three attendance-area
+          layers), and a caller who was never told got layer 0's answer
+          to a question about another layer.
+        * ``layer_reloading``: see RELOAD_WINDOW_S.
+        """
+        notes: List[Dict[str, Any]] = []
+        try:
+            item = await self.get_dataset(item_id)
+            url = (item.get("url") or "").rstrip("/")
+            layer_url = self._layer_url(url, layer_index)
+            self._validate_service_url(layer_url)
+            m = re.search(r"^(.*)/(\d+)$", layer_url)
+            # A portal item that itself names one layer defaulted nothing.
+            if m and layer_index is None and not re.search(r"/\d+$", url):
+                chosen = int(m.group(2))
+                entries = self._service_entries(
+                    await self._get_meta_json(m.group(1))
+                )
+                if len(entries) > 1:
+                    chosen_name = next(
+                        (n for i, n in entries if i == chosen), "?"
+                    )
+                    others = ", ".join(
+                        f"{i} ({n})" for i, n in entries[:40] if i != chosen
+                    )
+                    notes.append(
+                        {
+                            "code": "other_layers",
+                            "count": len(entries) - 1,
+                            "message": (
+                                f"This service holds {len(entries)} "
+                                f"layers and this result is layer "
+                                f"{chosen} ({chosen_name}) ONLY. Other "
+                                f"layers: {others}. If the question is "
+                                f"about one of those, repeat the call "
+                                f"with layer_index=<n> (get_layer_schema "
+                                f"takes layer_index too)."
+                            ),
+                        }
+                    )
+            reloading = await self._reload_caveat(layer_url, empty=empty)
+            if reloading:
+                notes.append(reloading)
+        except Exception:
+            pass
+        return notes
+
+    def _add_caveats(
+        self, text: str, structured: Any, caveats: List[Dict[str, Any]]
+    ) -> str:
+        for caveat in reversed(caveats):
+            text = self._add_caveat(text, structured, caveat)
+        return text
+
+    async def _other_layers_hint(self, layer_url: str) -> str:
+        """' This service also holds ...' for an error about one layer."""
+        m = re.search(r"^(.*)/(\d+)$", layer_url)
+        if not m:
+            return ""
+        try:
+            root = await self._get_meta_json(m.group(1))
+        except Exception:
+            return ""
+        others = [
+            f"{e['id']} ({e.get('name', '?')}, "
+            f"{str(e.get('geometryType') or 'table').replace('esriGeometry', '')})"
+            for e in (root.get("layers") or []) + (root.get("tables") or [])
+            if isinstance(e, dict)
+            and isinstance(e.get("id"), int)
+            and e["id"] != int(m.group(2))
+        ]
+        if not others:
+            return ""
+        return (
+            f". This is layer {m.group(2)} of the service, which also "
+            f"holds: {', '.join(others[:40])}. Pass layer_index=<n> to "
+            f"use one of those"
+        )
+
+    @staticmethod
+    def _add_caveat(
+        text: str, structured: Any, caveat: Optional[Dict[str, Any]]
+    ) -> str:
+        """Put one caveat at the front of both result channels."""
+        if not caveat:
+            return text
+        if isinstance(structured, dict) and isinstance(
+            structured.get("caveats"), list
+        ):
+            structured["caveats"].insert(0, caveat)
+        return f"**NOTE:** {caveat['message']}\n\n{text}"
+
+    # A hosted layer that its publisher reloads in place (truncate, then
+    # append) answers queries while the reload runs: a count of 36,000
+    # for a 129,700-row address layer, and "no records" for streets that
+    # exist, were both seen on 2026-11-25 during Anchorage's nightly
+    # reload. The reload moves the layer's schemaLastEditDate, so a
+    # stamp this recent means the answer may be from a half-loaded
+    # layer.
+    RELOAD_WINDOW_S = 1800.0
+    # A cached copy of the metadata younger than this is trusted when
+    # deciding whether to look again after an empty result.
+    RELOAD_RECHECK_AFTER_S = 60.0
+
+    @classmethod
+    def _reload_caveat_from(
+        cls, meta: Any, now: Optional[float] = None
+    ) -> Optional[Dict[str, Any]]:
+        editing = (meta or {}).get("editingInfo") or {}
+        stamp = editing.get("schemaLastEditDate")
+        if not isinstance(stamp, (int, float)) or isinstance(stamp, bool):
+            return None
+        age = (time.time() if now is None else now) - stamp / 1000.0
+        if age < 0 or age >= cls.RELOAD_WINDOW_S:
+            return None
+        at = datetime.fromtimestamp(stamp / 1000.0, tz=timezone.utc)
+        minutes = int(age // 60)
+        return {
+            "code": "layer_reloading",
+            "message": (
+                f"This layer was republished at {at:%H:%M} UTC "
+                f"({minutes} minute(s) ago). While a publisher reloads "
+                f"a layer, a query can return too few records or none "
+                f"at all. Do not report an empty or low result from "
+                f"this call as fact: repeat it in a few minutes."
+            ),
+        }
+
+    async def _reload_caveat(
+        self, layer_url: str, empty: bool = False
+    ) -> Optional[Dict[str, Any]]:
+        """The layer_reloading caveat for ``layer_url``, or None.
+
+        Reads the cached layer metadata. After an EMPTY result, a cached
+        copy older than RELOAD_RECHECK_AFTER_S is fetched again, since a
+        reload that began after it was cached is exactly the case that
+        produces a false "no records". Best-effort: never raises.
+        """
+        try:
+            self._validate_service_url(layer_url)
+            if empty:
+                hit = self._meta_cache.get(layer_url)
+                if hit is not None:
+                    cached_for = self.META_CACHE_TTL_S - (
+                        hit[0] - time.monotonic()
+                    )
+                    if cached_for > self.RELOAD_RECHECK_AFTER_S:
+                        self._meta_cache.pop(layer_url, None)
+            return self._reload_caveat_from(
+                await self._get_meta_json(layer_url)
+            )
+        except Exception:
+            return None
 
     @staticmethod
     def _webmerc_to_wgs84(x: float, y: float) -> Tuple[float, float]:
@@ -3956,7 +4310,9 @@ class ArcGISHubPlugin(DataPlugin):
         except Exception:
             return None
 
-    async def _safe_layer_meta(self, item_id: str) -> Dict[str, Any]:
+    async def _safe_layer_meta(
+        self, item_id: str, layer_index: Optional[int] = None
+    ) -> Dict[str, Any]:
         # Best-effort lookup of the layer quick-meta (date fields,
         # coded domains, geometry type, name field) for an item.
         # Used by paths (spatial_*) that don't otherwise need the layer
@@ -3965,7 +4321,7 @@ class ArcGISHubPlugin(DataPlugin):
         # rather than blocking the user's spatial result.
         try:
             item = await self.get_dataset(item_id)
-            service_url = self._ensure_layer_url(item.get("url", ""))
+            service_url = self._layer_url(item.get("url"), layer_index)
             if not service_url:
                 return {}
             return await self._get_layer_quick_meta(service_url) or {}
@@ -6767,6 +7123,7 @@ class ArcGISHubPlugin(DataPlugin):
                 limit=effective_limit,
                 return_geometry=return_geometry,
                 info=overflow,
+                edge_tolerance=True,
             ),
             self._safe_layer_meta(source_item_id),
         )
@@ -6824,6 +7181,12 @@ class ArcGISHubPlugin(DataPlugin):
                 "container_polygons_matched": matched_polygons,
             }
         )
+        if overflow.get("edge_tolerance_m"):
+            caveat = self._edge_tolerance_caveat(
+                overflow["edge_tolerance_m"]
+            )
+            structured["caveats"].append(caveat)
+            body += f"\n\n_{caveat['message']}_"
         return header + body, structured
 
     async def _get_distinct_values(
@@ -6845,6 +7208,10 @@ class ArcGISHubPlugin(DataPlugin):
         limit = min(self._int_arg(args, "limit", 50), 500)
 
         layer_url = await self._resolve_layer_url(item_id)
+        d_index = self._layer_index_arg(args)
+        if d_index is not None:
+            layer_url = self._layer_url(layer_url, d_index)
+            await self._require_layer(layer_url)
         meta = await self._fetch_layer_meta(
             layer_url, require_fields=(field,)
         )
@@ -7294,6 +7661,21 @@ class ArcGISHubPlugin(DataPlugin):
         by_value: Dict[Any, List[Dict[str, Any]]] = defaultdict(list)
         for value, geom in valid_cls:
             by_value[value].append(geom)
+        # See EDGE_TOLERANCE_M: without it a parcel sharing an edge with
+        # the next zone "spans" both.
+        edge_tolerance = self._edge_tolerance_of(src_meta)
+
+        def inset(esri_geom: Dict[str, Any]) -> Dict[str, Any]:
+            shrunk = (
+                self._inset_esri_rings(
+                    esri_geom.get("rings") or [], edge_tolerance
+                )
+                if edge_tolerance
+                else None
+            )
+            # A polygon too thin to shrink keeps its outline: better a
+            # generous test than a zone that can match nothing.
+            return {**esri_geom, "rings": shrunk} if shrunk else esri_geom
 
         sem = asyncio.Semaphore(self.SPANNING_QUERY_CONCURRENCY)
         src_to_values: Dict[Any, set] = defaultdict(set)
@@ -7388,7 +7770,7 @@ class ArcGISHubPlugin(DataPlugin):
                     "spatialReference": {"wkid": 4326},
                 }
                 skipped_polys += skipped_in_value
-                await query_geometry(value, combined)
+                await query_geometry(value, inset(combined))
                 return
             # Combined too big -- fall back to per-polygon for this
             # value. Rare, but real for sprawling zone categories.
@@ -7399,7 +7781,7 @@ class ArcGISHubPlugin(DataPlugin):
                 except ValueError:
                     skipped_polys += 1
                     continue
-                await query_geometry(value, esri)
+                await query_geometry(value, inset(esri))
 
         await asyncio.gather(
             *[
@@ -7438,6 +7820,14 @@ class ArcGISHubPlugin(DataPlugin):
         # Structured twin of the "Skipped" line, so structuredContent-only
         # clients also learn the qualifying count may be an undercount.
         skip_caveats: List[Dict[str, Any]] = []
+        if edge_tolerance:
+            skip_caveats.append(self._edge_tolerance_caveat(edge_tolerance))
+            lines.append(
+                f"**Boundary rule:** a feature counts as touching a "
+                f"value only where it reaches more than about "
+                f"{edge_tolerance:g} m inside it; features that merely "
+                f"share a boundary are not counted."
+            )
         if cls_cap_hit:
             skip_caveats.append(
                 {
@@ -8860,8 +9250,36 @@ class ArcGISHubPlugin(DataPlugin):
         "find_features_spanning_classifications": SPANNING_OUTPUT_SCHEMA,
     }
 
+    LAYER_INDEX_TOOLS = frozenset(
+        {
+            "query_data",
+            "spatial_query_point",
+            "spatial_query_polygon",
+            "get_distinct_values",
+        }
+    )
+    LAYER_INDEX_PROPERTY = {
+        "type": "integer",
+        "minimum": 0,
+        "description": (
+            "Which layer of the service to read (default 0). A service "
+            "can hold several layers -- e.g. school points in layer 0 "
+            "and attendance areas in layers 1-3. get_layer_schema, "
+            "search_layers_by_field and the other_layers caveat give "
+            "the indexes."
+        ),
+    }
+
     def get_tools(self) -> List[ToolDefinition]:
         tools = self._tool_definitions()
+        for tool in tools:
+            props = (tool.input_schema or {}).get("properties")
+            if (
+                tool.name in self.LAYER_INDEX_TOOLS
+                and isinstance(props, dict)
+                and "layer_index" not in props
+            ):
+                props["layer_index"] = dict(self.LAYER_INDEX_PROPERTY)
         # Every tool in this plugin is read-only and reaches out to external
         # ArcGIS services, so advertise the MCP safety hints uniformly. This
         # lets clients (e.g. M365 Copilot) treat them as safe and skip
@@ -10098,6 +10516,15 @@ class ArcGISHubPlugin(DataPlugin):
 
             elif tool_name == "get_distinct_values":
                 text, structured = await self._get_distinct_values(arguments)
+                text = self._add_caveats(
+                    text,
+                    structured,
+                    await self._layer_notes(
+                        str(arguments.get("item_id") or "").strip(),
+                        self._layer_index_arg(arguments),
+                        empty=not structured.get("values"),
+                    ),
+                )
 
             elif tool_name == "search_layers_by_field":
                 text, structured = await self._search_layers_by_field(
@@ -10151,10 +10578,9 @@ class ArcGISHubPlugin(DataPlugin):
                 }
 
                 # Resolve service URL once for parallel queries
+                layer_index = self._layer_index_arg(arguments)
                 item = await self.get_dataset(item_id)
-                service_url = self._ensure_layer_url(
-                    item.get("url", "")
-                )
+                service_url = self._layer_url(item.get("url"), layer_index)
                 validated_where = WhereValidator.validate(where)
 
                 # Fetch the layer quick-meta up front so we can
@@ -10184,6 +10610,7 @@ class ArcGISHubPlugin(DataPlugin):
                         filters,
                         fetch_limit,
                         return_geometry=return_geometry,
+                        layer_index=layer_index,
                     ),
                     self._get_record_count(service_url, validated_where),
                 ]
@@ -10206,6 +10633,13 @@ class ArcGISHubPlugin(DataPlugin):
                         # Large (or uncounted) result: the default
                         # behaviour, exactly as before the over-fetch.
                         records = records[:effective_limit]
+                # The count failed and the page is full: more may match.
+                # Without this the page read as the whole set (25 rows,
+                # or 1,000, with no TRUNCATED banner and truncated=false).
+                count_failed_full_page = (
+                    total_count is None
+                    and len(records) >= effective_limit
+                )
                 # NOTE: f=geojson does NOT render dates as ISO strings
                 # on MOA hosted services (verified live: epoch ms in
                 # GeoJSON properties), so the conversion applies to the
@@ -10237,9 +10671,17 @@ class ArcGISHubPlugin(DataPlugin):
                     last_edit_date=quick_meta.get("last_edit_date"),
                     coverage_pct=quick_meta.get("coverage_pct"),
                     auto_expanded_from=auto_expanded_from,
+                    limit_reached=count_failed_full_page,
                 )
                 if not records:
                     text += self._no_data_hint(where)
+                text = self._add_caveats(
+                    text,
+                    structured,
+                    await self._layer_notes(
+                        item_id, layer_index, empty=not records
+                    ),
+                )
                 text = self._apply_result_banner(item_id, text, structured)
 
             elif tool_name == "spatial_query_point":
@@ -10258,6 +10700,7 @@ class ArcGISHubPlugin(DataPlugin):
                     )
                 limit = min(self._int_arg(arguments, "limit", 10), 50)
                 overflow: Dict[str, Any] = {}
+                layer_index = self._layer_index_arg(arguments)
                 records, layer_meta = await asyncio.gather(
                     self.spatial_query_point(
                         item_id,
@@ -10269,8 +10712,9 @@ class ArcGISHubPlugin(DataPlugin):
                         },
                         limit=limit,
                         info=overflow,
+                        layer_index=layer_index,
                     ),
-                    self._safe_layer_meta(item_id),
+                    self._safe_layer_meta(item_id, layer_index),
                 )
                 if not records:
                     text = (
@@ -10315,6 +10759,13 @@ class ArcGISHubPlugin(DataPlugin):
                         }
                     )
                     self._mark_whole_page(structured, overflow)
+                text = self._add_caveats(
+                    text,
+                    structured,
+                    await self._layer_notes(
+                        item_id, layer_index, empty=not records
+                    ),
+                )
                 text = self._apply_result_banner(item_id, text, structured)
 
             elif tool_name == "spatial_query_polygon":
@@ -10349,6 +10800,7 @@ class ArcGISHubPlugin(DataPlugin):
                     else min(requested_limit, 1000)
                 )
                 overflow = {}
+                layer_index = self._layer_index_arg(arguments)
                 records, layer_meta = await asyncio.gather(
                     self.spatial_query_polygon(
                         item_id,
@@ -10365,8 +10817,9 @@ class ArcGISHubPlugin(DataPlugin):
                         distance=arguments.get("distance"),
                         units=arguments.get("units", "meters"),
                         info=overflow,
+                        layer_index=layer_index,
                     ),
-                    self._safe_layer_meta(item_id),
+                    self._safe_layer_meta(item_id, layer_index),
                 )
                 # Dates convert in BOTH branches: f=geojson does NOT
                 # render dates as ISO strings on MOA hosted services
@@ -10414,6 +10867,13 @@ class ArcGISHubPlugin(DataPlugin):
                         }
                     )
                     self._mark_whole_page(structured, overflow)
+                text = self._add_caveats(
+                    text,
+                    structured,
+                    await self._layer_notes(
+                        item_id, layer_index, empty=not records
+                    ),
+                )
                 text = self._apply_result_banner(item_id, text, structured)
 
             elif tool_name == "aggregate_by_polygon":

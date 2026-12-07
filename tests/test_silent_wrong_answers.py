@@ -54,6 +54,9 @@ def plugin():
         return_value={"url": LAYER, "type": "Feature Service"}
     )
     p._safe_layer_meta = AsyncMock(return_value={})
+    # Which-layer notes cost their own metadata request; the tests here
+    # count the query's requests.
+    p._layer_notes = AsyncMock(return_value=[])
     return p
 
 
