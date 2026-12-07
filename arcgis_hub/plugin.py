@@ -2334,6 +2334,8 @@ class ArcGISHubPlugin(DataPlugin):
         self._validate_service_url(target_url)
         if layer_index is not None:
             await self._require_layer(target_url)
+        original_filter: Optional[Dict[str, Any]] = None
+        edge_ids_used = False
         if edge_tolerance and buffer_distance is None:
             tolerance = await self._edge_tolerance_for(target_url)
             inset = (
@@ -2342,6 +2344,7 @@ class ArcGISHubPlugin(DataPlugin):
                 else None
             )
             if inset:
+                original_filter = esri_filter
                 esri_filter = {**esri_filter, "rings": inset}
                 if info is not None:
                     info["edge_tolerance_m"] = tolerance
@@ -2380,6 +2383,29 @@ class ArcGISHubPlugin(DataPlugin):
             )
 
         query_url = f"{target_url}/query"
+        if original_filter is not None:
+            # The shrunk area alone misses a small feature that lies
+            # wholly inside the area but near its edge (a garage in the
+            # corner of a lot). So: what reaches into the shrunk area,
+            # plus what the original area contains outright.
+            ids = await self._edge_tolerant_ids(
+                query_url, where_clause, esri_filter, original_filter
+            )
+            if ids is not None:
+                if info is not None and len(ids) > effective_limit:
+                    info["total_count"] = len(ids)
+                if not ids:
+                    return []
+                params = {
+                    k: v
+                    for k, v in params.items()
+                    if k
+                    not in ("geometry", "geometryType", "inSR", "spatialRel")
+                }
+                params["objectIds"] = ",".join(
+                    map(str, ids[:effective_limit])
+                )
+                edge_ids_used = True
         try:
             # POST because filter polygons routinely exceed URL length
             # limits -- spatial_query_point can get away with GET, this
@@ -2419,15 +2445,16 @@ class ArcGISHubPlugin(DataPlugin):
             )
 
         features = data.get("features") or []
-        await self._spatial_overflow(
-            "post",
-            query_url,
-            params,
-            data,
-            returned=len(features),
-            requested=effective_limit,
-            info=info,
-        )
+        if not edge_ids_used:
+            await self._spatial_overflow(
+                "post",
+                query_url,
+                params,
+                data,
+                returned=len(features),
+                requested=effective_limit,
+                info=info,
+            )
         if return_geometry:
             return [
                 {
@@ -2620,6 +2647,11 @@ class ArcGISHubPlugin(DataPlugin):
     # and a survey-grade sliver; a feature whose only presence in an
     # area is a strip narrower than that is treated as a neighbour.
     EDGE_TOLERANCE_M = 8.0
+    # A piece of the area too narrow to survive the shrink is kept whole
+    # when it is at least this large; smaller leftovers are the corners
+    # the shrink rounds off.
+    EDGE_TOLERANCE_KEEP_M2 = 25.0
+    EDGE_TOLERANCE_REGROW_SLACK_M = 0.25
     _POINT_GEOMETRY_TYPES = frozenset(
         {"esriGeometryPoint", "esriGeometryMultipoint"}
     )
@@ -2633,6 +2665,13 @@ class ArcGISHubPlugin(DataPlugin):
         Returns Esri-oriented rings, or None when nothing is left (a
         polygon narrower than twice the distance) or the input cannot
         be offset -- callers then keep the rings they had.
+
+        What is narrower than twice the distance vanishes when shrunk:
+        a 50-ft lot zoned on its own, the neck of a flag-shaped zone.
+        Those pieces are kept at their full outline (see
+        EDGE_TOLERANCE_KEEP_M2), so a feature in one still matches it:
+        better a generous test there than an area that can match
+        nothing.
         """
         pts = [
             pt
@@ -2679,6 +2718,34 @@ class ArcGISHubPlugin(DataPlugin):
                 clean, pyclipper.JT_MITER, pyclipper.ET_CLOSEDPOLYGON
             )
             solution = po.Execute(-meters * 100.0)
+            if not solution:
+                return None
+            # What the shrink removed for being narrow: grow the result
+            # back (a little further, so the strip lost along every
+            # ordinary edge is not counted) and subtract it from the
+            # original.
+            grow = pyclipper.PyclipperOffset()
+            grow.AddPaths(
+                solution, pyclipper.JT_MITER, pyclipper.ET_CLOSEDPOLYGON
+            )
+            regrown = grow.Execute(
+                (meters + cls.EDGE_TOLERANCE_REGROW_SLACK_M) * 100.0
+            )
+            diff = pyclipper.Pyclipper()
+            diff.AddPaths(clean, pyclipper.PT_SUBJECT, True)
+            if regrown:
+                diff.AddPaths(regrown, pyclipper.PT_CLIP, True)
+            lost = diff.Execute(
+                pyclipper.CT_DIFFERENCE,
+                pyclipper.PFT_NONZERO,
+                pyclipper.PFT_NONZERO,
+            )
+            keep_cm2 = cls.EDGE_TOLERANCE_KEEP_M2 * 1e4
+            solution = list(solution) + [
+                path
+                for path in lost
+                if abs(pyclipper.Area(path)) >= keep_cm2
+            ]
         except pyclipper.ClipperException:
             return None
         out: List[List[List[float]]] = []
@@ -2689,6 +2756,52 @@ class ArcGISHubPlugin(DataPlugin):
             ring.append(list(ring[0]))
             out.append(ring)
         return out or None
+
+    async def _edge_tolerant_ids(
+        self,
+        query_url: str,
+        where: str,
+        inset_filter: Dict[str, Any],
+        original_filter: Dict[str, Any],
+    ) -> Optional[List[int]]:
+        """Object ids of the features that reach into ``inset_filter``
+        or lie wholly inside ``original_filter``, ascending. None when
+        either lookup fails; the caller then asks the shrunk area only.
+        """
+
+        async def ids_for(geom: Dict[str, Any], rel: str) -> List[int]:
+            resp = await self._send(
+                "post",
+                query_url,
+                data={
+                    "where": where,
+                    "geometry": json.dumps(geom, separators=(",", ":")),
+                    "geometryType": "esriGeometryPolygon",
+                    "inSR": "4326",
+                    "spatialRel": rel,
+                    "returnIdsOnly": "true",
+                    "f": "json",
+                },
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            if not isinstance(data, dict) or "error" in data:
+                raise RuntimeError("ids query failed")
+            if "objectIds" not in data:
+                raise RuntimeError("no objectIds in the answer")
+            return [int(i) for i in data.get("objectIds") or []]
+
+        try:
+            reaching, inside = await asyncio.gather(
+                ids_for(inset_filter, "esriSpatialRelIntersects"),
+                # Contains: the query polygon contains the feature.
+                ids_for(original_filter, "esriSpatialRelContains"),
+            )
+        except UpstreamTimeoutError:
+            raise
+        except Exception:
+            return None
+        return sorted(set(reaching) | set(inside))
 
     async def _edge_tolerance_for(self, layer_url: str) -> float:
         """EDGE_TOLERANCE_M for a line or polygon layer, 0 for points
@@ -2707,15 +2820,23 @@ class ArcGISHubPlugin(DataPlugin):
             return 0.0
         return self.EDGE_TOLERANCE_M
 
-    def _edge_tolerance_caveat(self, meters: float) -> Dict[str, Any]:
+    def _edge_tolerance_caveat(
+        self, meters: float, wholly_inside: bool = False
+    ) -> Dict[str, Any]:
         return {
             "code": "edge_tolerance",
             "message": (
-                f"A feature counts as in an area only where it reaches "
-                f"more than about {meters:g} m inside it. Features that "
-                f"merely share a boundary with the area, or overlap it "
-                f"by a narrower strip, are treated as neighbours and "
-                f"left out."
+                (
+                    f"A feature counts as in an area when it lies wholly "
+                    f"inside it or reaches more than about {meters:g} m "
+                    f"inside it."
+                    if wholly_inside
+                    else f"A feature counts as in an area only where it "
+                    f"reaches more than about {meters:g} m inside it."
+                )
+                + " Features that merely share a boundary with the area, "
+                "or overlap it by a narrower strip, are treated as "
+                "neighbours and left out."
             ),
         }
 
@@ -4189,8 +4310,8 @@ class ArcGISHubPlugin(DataPlugin):
     # stamp this recent means the answer may be from a half-loaded
     # layer.
     RELOAD_WINDOW_S = 1800.0
-    # A cached copy of the metadata younger than this is trusted when
-    # deciding whether to look again after an empty result.
+    # A cached copy of the metadata younger than this is trusted; an
+    # older one is read again before a result is vouched for.
     RELOAD_RECHECK_AFTER_S = 60.0
 
     @classmethod
@@ -4222,21 +4343,31 @@ class ArcGISHubPlugin(DataPlugin):
     ) -> Optional[Dict[str, Any]]:
         """The layer_reloading caveat for ``layer_url``, or None.
 
-        Reads the cached layer metadata. After an EMPTY result, a cached
-        copy older than RELOAD_RECHECK_AFTER_S is fetched again, since a
-        reload that began after it was cached is exactly the case that
-        produces a false "no records". Best-effort: never raises.
+        A cached copy of the layer metadata older than
+        RELOAD_RECHECK_AFTER_S is fetched again: a reload that began
+        after it was cached is exactly the case to catch, and the cache
+        outlives the reload window. That holds for any result, not only
+        an empty one -- a half-loaded layer answers with a low count as
+        readily as with none (``empty`` is kept for callers and no
+        longer changes anything). If the fresh read fails, the cached
+        copy is kept and used. Best-effort: never raises.
         """
         try:
             self._validate_service_url(layer_url)
-            if empty:
-                hit = self._meta_cache.get(layer_url)
-                if hit is not None:
-                    cached_for = self.META_CACHE_TTL_S - (
-                        hit[0] - time.monotonic()
-                    )
-                    if cached_for > self.RELOAD_RECHECK_AFTER_S:
-                        self._meta_cache.pop(layer_url, None)
+            hit = self._meta_cache.get(layer_url)
+            if hit is not None:
+                cached_for = self.META_CACHE_TTL_S - (
+                    hit[0] - time.monotonic()
+                )
+                if cached_for > self.RELOAD_RECHECK_AFTER_S:
+                    self._meta_cache.pop(layer_url, None)
+                    try:
+                        return self._reload_caveat_from(
+                            await self._get_meta_json(layer_url)
+                        )
+                    except Exception:
+                        self._meta_cache.setdefault(layer_url, hit)
+                        return self._reload_caveat_from(hit[1])
             return self._reload_caveat_from(
                 await self._get_meta_json(layer_url)
             )
@@ -7187,11 +7318,19 @@ class ArcGISHubPlugin(DataPlugin):
             f"**City:** {city}  |  "
             f"**Container polygons matched:** {matched_polygons:,}\n\n"
         )
+        edge_caveats: List[Dict[str, Any]] = []
+        if overflow.get("edge_tolerance_m"):
+            edge_caveats.append(
+                self._edge_tolerance_caveat(
+                    overflow["edge_tolerance_m"], wholly_inside=True
+                )
+            )
         if not records:
             return (
                 header
                 + f"No features in `{source_item_id}` fall inside the "
                 f"selected polygon(s)."
+                + "".join(f"\n\n_{c['message']}_" for c in edge_caveats)
             ), {
                 "query": {
                     "item_id": source_item_id,
@@ -7210,7 +7349,7 @@ class ArcGISHubPlugin(DataPlugin):
                     "truncated": False,
                 },
                 "rows": [],
-                "caveats": [],
+                "caveats": edge_caveats,
             }
         body, structured = self._format_query_results(
             records,
@@ -7233,10 +7372,7 @@ class ArcGISHubPlugin(DataPlugin):
                 "container_polygons_matched": matched_polygons,
             }
         )
-        if overflow.get("edge_tolerance_m"):
-            caveat = self._edge_tolerance_caveat(
-                overflow["edge_tolerance_m"]
-            )
+        for caveat in edge_caveats:
             structured["caveats"].append(caveat)
             body += f"\n\n_{caveat['message']}_"
         return header + body, structured

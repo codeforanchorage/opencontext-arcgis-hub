@@ -112,6 +112,24 @@ not format-clean.
 
 ## Releases
 
+**1.5.3** — three findings from a review of 1.5.0:
+
+- The 8 m boundary rule deleted any piece of an area narrower than
+  16 m (a 50-ft lot zoned on its own, the neck of a flag-shaped zone),
+  so nothing could match it. Such a piece now keeps its full outline.
+- `filter_by_polygon` tested the shrunk area only, so a small feature
+  wholly inside the area but near its edge was left out (a garage in
+  the corner of a lot), and an empty result carried no caveat. It now
+  returns what reaches into the shrunk area plus what the area as drawn
+  contains outright, and always states the rule. On 40 Anchorage
+  residential lots this returned 62 buildings where 1.5.0 returned 60
+  and a plain intersect 74 (the rest being neighbours' buildings on the
+  lot line).
+- The `layer_reloading` caveat re-read stale layer metadata only after
+  an empty result. A half-loaded layer answers with a low count as
+  readily, so metadata cached for more than a minute is now re-read
+  before any result.
+
 **1.5.2** — `find_features_spanning_classifications` answered with a
 tool error when no classification polygon lay near the source features
 (1.5.1 introduced this). It is an answer again: zero rows and a
