@@ -9,6 +9,7 @@ its neighbours, because the PR polygon was not among the 1,000.
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
+from jsonschema import Draft202012Validator
 
 from tests.profile import ExampleConfig, ExamplePlugin
 
@@ -148,9 +149,25 @@ class TestClassificationReadIsLimitedToTheSourceExtent:
         assert paged.call_args.kwargs["extra_params"] is None
 
     @pytest.mark.asyncio
-    async def test_no_polygon_near_the_source_is_said_plainly(self, plugin):
-        out, _ = await _run(plugin, EXTENT, [], cls_count=40)
-        assert "within the area of the source features" in str(out)
+    @pytest.mark.parametrize("cls_count", [40, None])
+    async def test_no_polygon_near_the_source_is_an_answer_not_an_error(
+        self, plugin, cls_count
+    ):
+        """'Which Girdwood parcels span two flood zones' with no such
+        zone near Girdwood is "none", as it was when the whole layer
+        was read."""
+        out, _ = await _run(plugin, EXTENT, [], cls_count=cls_count)
+        assert not isinstance(out, Exception), out
+        text, s = out
+        assert "lies within the area" in text
+        Draft202012Validator(ExamplePlugin.SPANNING_OUTPUT_SCHEMA).validate(s)
+        assert s["rows"] == []
+        assert s["summary"] == {
+            "source_features": 1, "qualifying": 0, "returned": 0
+        }
+        assert [c["code"] for c in s["caveats"]] == [
+            "no_classification_nearby"
+        ]
 
     @pytest.mark.asyncio
     async def test_where_matching_nothing_keeps_its_own_message(

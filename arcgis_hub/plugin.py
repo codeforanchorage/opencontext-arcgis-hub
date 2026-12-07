@@ -7682,18 +7682,46 @@ class ArcGISHubPlugin(DataPlugin):
             # Polygons match classification_where, just none near the
             # source features: every source feature touches 0 values.
             # Only an empty whole-layer read means the WHERE is wrong.
+            # The honest answer is then "none", not an error. (A failed
+            # count is read the same way: the fetch just accepted this
+            # WHERE, so it is not malformed.)
             cls_total = await self._get_record_count(
                 classification_url, classification_where
             )
             if cls_total != 0:
-                raise ToolInputError(
-                    f"no classification polygon matching "
+                message = (
+                    f"No classification polygon matching "
                     f"classification_where ({classification_where!r}) "
-                    f"lies within the area of the source features, so "
-                    f"no source feature touches any value. Check that "
-                    f"the two layers cover the same area, or widen "
+                    f"lies within the area of the {source_count:,} "
+                    f"source feature(s), so none of them touches any "
+                    f"`{classification_field}` value and none spans "
+                    f"two. If that is unexpected, check that the two "
+                    f"layers cover the same area, or widen "
                     f"classification_where."
                 )
+                return message, {
+                    "query": {
+                        "source_item_id": source_item_id,
+                        "classification_item_id": classification_item_id,
+                        "classification_field": classification_field,
+                        "source_where": source_where,
+                        "min_distinct": min_distinct,
+                        "limit": limit,
+                    },
+                    "summary": {
+                        "source_features": source_count,
+                        "qualifying": 0,
+                        "returned": 0,
+                    },
+                    "rows": [],
+                    "caveats": [
+                        {
+                            "code": "no_classification_nearby",
+                            "count": 0,
+                            "message": message,
+                        }
+                    ],
+                }
         if not cls_polys:
             raise ToolInputError(
                 f"classification_where ({classification_where!r}) "

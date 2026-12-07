@@ -112,6 +112,12 @@ not format-clean.
 
 ## Releases
 
+**1.5.2** — `find_features_spanning_classifications` answered with a
+tool error when no classification polygon lay near the source features
+(1.5.1 introduced this). It is an answer again: zero rows and a
+`no_classification_nearby` caveat. A `classification_where` that matches
+nothing anywhere is still refused.
+
 **1.5.1** — `find_features_spanning_classifications` read an arbitrary
 1,000 polygons of the classification layer. Anchorage's zoning layer
 has 1,703, so a parcel whose own zone was not among the 1,000 matched
