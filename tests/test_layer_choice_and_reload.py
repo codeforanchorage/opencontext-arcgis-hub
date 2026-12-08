@@ -254,6 +254,19 @@ class TestLayerIndexIsNotSilentlyDropped:
         plugin._send = Upstream()
         result = await plugin.execute_tool(tool, {"layer_index": 2})
         assert not result.success
+        # These work on two layers and take one index for each.
+        for index_arg, _ in ExamplePlugin.ITEM_LAYER_INDEX_ARGS[tool]:
+            assert index_arg in result.error_message
+        assert "instead of layer_index" in result.error_message
+        assert not plugin._send.calls
+
+    @pytest.mark.asyncio
+    async def test_a_tool_with_no_layer_argument_refuses(self, plugin):
+        plugin._send = Upstream()
+        result = await plugin.execute_tool(
+            "find_gis_content", {"topic": "parks", "layer_index": 2}
+        )
+        assert not result.success
         assert "does not take layer_index" in result.error_message
         for name in ExamplePlugin.LAYER_INDEX_TOOLS | {"get_layer_schema"}:
             assert name in result.error_message
@@ -265,9 +278,7 @@ class TestLayerIndexIsNotSilentlyDropped:
         result = await plugin.execute_tool(
             "filter_by_polygon", {"layer_index": None}
         )
-        assert "does not take layer_index" not in (
-            result.error_message or ""
-        )
+        assert "instead of layer_index" not in (result.error_message or "")
 
     @pytest.mark.asyncio
     async def test_tools_that_take_it_still_do(self, plugin):

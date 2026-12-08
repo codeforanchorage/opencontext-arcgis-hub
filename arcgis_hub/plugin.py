@@ -2238,6 +2238,7 @@ class ArcGISHubPlugin(DataPlugin):
         info: Optional[Dict[str, Any]] = None,
         layer_index: Optional[int] = None,
         edge_tolerance: bool = False,
+        filter_layer_index: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
         """Find features in a target layer that spatially relate to a polygon filter.
 
@@ -2320,8 +2321,12 @@ class ArcGISHubPlugin(DataPlugin):
                 if unioned:
                     esri_filter["rings"] = unioned
         else:
-            esri_filter = await self._fetch_filter_polygon(
-                filter_item_id, filter_where
+            esri_filter = await (
+                self._fetch_filter_polygon(filter_item_id, filter_where)
+                if filter_layer_index is None
+                else self._fetch_filter_polygon(
+                    filter_item_id, filter_where, filter_layer_index
+                )
             )
 
         item = await self.get_dataset(resource_id)
@@ -2862,7 +2867,10 @@ class ArcGISHubPlugin(DataPlugin):
         }
 
     async def _fetch_filter_polygon(
-        self, filter_item_id: str, filter_where: str
+        self,
+        filter_item_id: str,
+        filter_where: str,
+        layer_index: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Resolve a polygon filter from feature(s) in another layer.
 
@@ -2884,8 +2892,10 @@ class ArcGISHubPlugin(DataPlugin):
             raise ToolInputError(
                 f"filter_item_id {filter_item_id} has no service URL"
             )
-        url = self._ensure_layer_url(url)
+        url = self._layer_url(url, layer_index)
         self._validate_service_url(url)
+        if layer_index is not None:
+            await self._require_layer(url)
 
         meta = await self._get_meta_json(url)
         geom_type = meta.get("geometryType", "")
@@ -2896,6 +2906,7 @@ class ArcGISHubPlugin(DataPlugin):
             raise ToolInputError(
                 f"filter_item_id must point at a polygon layer "
                 f"(got geometryType={geom_type or 'unknown'!r})"
+                + await self._other_layers_hint(url, "filter_layer_index")
             )
 
         query_url = f"{url}/query"
@@ -4082,8 +4093,9 @@ class ArcGISHubPlugin(DataPlugin):
             "`layer_index=N` to get_layer_schema, query_data, "
             "get_distinct_values, spatial_query_point or "
             "spatial_query_polygon: without it they read layer 0. The "
-            "polygon-analysis tools (aggregate, coverage, filter, "
-            "spanning) do not take layer_index and read layer 0 only._"
+            "tools that take two layers (aggregate, coverage, filter, "
+            "spanning) take one index per item instead, e.g. "
+            "`aggregation_layer_index=N`._"
         )
         return text + partial_note, _structured(matches, failed, caveats)
 
@@ -4263,8 +4275,13 @@ class ArcGISHubPlugin(DataPlugin):
         item_id: str,
         layer_index: Optional[int],
         empty: bool = False,
+        index_arg: str = "layer_index",
     ) -> List[Dict[str, Any]]:
         """Caveats about WHICH layer a data tool just read. Best-effort.
+
+        ``index_arg`` is the argument that selects the layer of this
+        item on the calling tool; when it is not plain ``layer_index``
+        the notes also say which item they are about.
 
         * ``other_layers``: the data tools read layer 0 of a service
           unless told otherwise. A service often holds several layers (a
@@ -4298,18 +4315,35 @@ class ArcGISHubPlugin(DataPlugin):
                             "code": "other_layers",
                             "count": len(entries) - 1,
                             "message": (
-                                f"This service holds {len(entries)} "
-                                f"layers and this result is layer "
-                                f"{chosen} ({chosen_name}) ONLY. Other "
-                                f"layers: {others}. If the question is "
-                                f"about one of those, repeat the call "
-                                f"with layer_index=<n> (get_layer_schema "
-                                f"takes layer_index too)."
+                                (
+                                    f"This service holds {len(entries)} "
+                                    f"layers and this result is layer "
+                                    f"{chosen} ({chosen_name}) ONLY."
+                                    if index_arg == "layer_index"
+                                    else f"The service given as "
+                                    f"{index_arg.replace('layer_index', 'item_id')}"
+                                    f" holds {len(entries)} layers and "
+                                    f"layer {chosen} ({chosen_name}) "
+                                    f"ONLY was used."
+                                )
+                                + f" Other layers: {others}. If the "
+                                f"question is about one of those, "
+                                f"repeat the call with {index_arg}=<n> "
+                                f"(get_layer_schema takes layer_index "
+                                f"too)."
                             ),
                         }
                     )
             reloading = await self._reload_caveat(layer_url, empty=empty)
             if reloading:
+                if index_arg != "layer_index":
+                    reloading = {
+                        **reloading,
+                        "message": (
+                            f"{index_arg.replace('layer_index', 'item_id')}: "
+                            + reloading["message"]
+                        ),
+                    }
                 notes.append(reloading)
         except Exception:
             pass
@@ -4322,7 +4356,9 @@ class ArcGISHubPlugin(DataPlugin):
             text = self._add_caveat(text, structured, caveat)
         return text
 
-    async def _other_layers_hint(self, layer_url: str) -> str:
+    async def _other_layers_hint(
+        self, layer_url: str, index_arg: str = "layer_index"
+    ) -> str:
         """' This service also holds ...' for an error about one layer."""
         m = re.search(r"^(.*)/(\d+)$", layer_url)
         if not m:
@@ -4343,7 +4379,7 @@ class ArcGISHubPlugin(DataPlugin):
             return ""
         return (
             f". This is layer {m.group(2)} of the service, which also "
-            f"holds: {', '.join(others[:40])}. Pass layer_index=<n> to "
+            f"holds: {', '.join(others[:40])}. Pass {index_arg}=<n> to "
             f"use one of those"
         )
 
@@ -5474,8 +5510,12 @@ class ArcGISHubPlugin(DataPlugin):
             return centroid
         return cls._geometry_representative_point(geometry)
 
-    async def _resolve_layer_url(self, item_id: str) -> str:
-        """Resolve an item ID to a validated /FeatureServer/N query URL."""
+    async def _resolve_layer_url(
+        self, item_id: str, layer_index: Optional[int] = None
+    ) -> str:
+        """Resolve an item ID to a validated /FeatureServer/N query URL:
+        the layer the item points at (layer 0 of a service), or layer
+        ``layer_index`` of its service, which must exist."""
         item_id = self._validate_item_id(item_id)
         item = await self.get_dataset(item_id)
         url = item.get("url", "")
@@ -5489,9 +5529,50 @@ class ArcGISHubPlugin(DataPlugin):
                 f"Item type '{item_type}' is not queryable."
             )
         self._refuse_submission_only(item, item_id)
-        url = self._ensure_layer_url(url)
+        url = self._layer_url(url, layer_index)
         self._validate_service_url(url)
+        if layer_index is not None:
+            await self._require_layer(url)
         return url
+
+    def _item_index(self, args: Dict[str, Any], name: str) -> Optional[int]:
+        """A ``<role>_layer_index`` argument when given, else None."""
+        if args.get(name) is None:
+            return None
+        return self._int_arg(args, name, 0)
+
+    async def _item_layer_url(
+        self, args: Dict[str, Any], item_id: str, index_arg: str
+    ) -> str:
+        """The layer of ``item_id`` that ``args[index_arg]`` selects."""
+        index = self._item_index(args, index_arg)
+        if index is None:
+            return await self._resolve_layer_url(item_id)
+        return await self._resolve_layer_url(item_id, index)
+
+    # The tools that work on two layers take one layer index per item.
+    # Without them the attendance areas, overlay districts and every
+    # other layer that is not layer 0 of its service could not be
+    # aggregated into, filtered by or spanned at all.
+    ITEM_LAYER_INDEX_ARGS = {
+        "aggregate_by_polygon": (
+            ("source_layer_index", "source_item_id"),
+            ("aggregation_layer_index", "aggregation_item_id"),
+        ),
+        "coverage_by_polygon": (
+            ("target_layer_index", "target_item_id"),
+            ("overlay_layer_index", "overlay_item_id"),
+        ),
+        "filter_by_polygon": (
+            ("source_layer_index", "source_item_id"),
+            ("container_layer_index", "container_item_id"),
+        ),
+        "find_features_spanning_classifications": (
+            ("source_layer_index", "source_item_id"),
+            ("classification_layer_index", "classification_item_id"),
+        ),
+        "spatial_query_polygon": (("filter_layer_index", "filter_item_id"),),
+    }
 
     _OID_FALLBACK_NAMES = ("OBJECTID", "OID", "FID")
 
@@ -5542,6 +5623,7 @@ class ArcGISHubPlugin(DataPlugin):
         aggregation_item_id: str,
         group_by_field: str,
         agg_where: str,
+        layer_index: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
         """Fetch polygons from an aggregation layer with their group value.
 
@@ -5549,16 +5631,22 @@ class ArcGISHubPlugin(DataPlugin):
         Cached by (item_id, group_by_field, agg_where) for AGG_CACHE_TTL_SECONDS.
         """
         validated_where = WhereValidator.validate(agg_where or "1=1")
-        cache_key = (
+        cache_key: Tuple[Any, ...] = (
             self._validate_item_id(aggregation_item_id),
             group_by_field,
             validated_where,
         )
+        if layer_index is not None:
+            cache_key += (layer_index,)
         now = time.time()
         # The layer's metadata is read BEFORE the cache is consulted (it is
         # itself cached for META_CACHE_TTL_S, so this is usually free): its
         # edit date is what says whether a cached set is still the layer.
-        layer_url = await self._resolve_layer_url(aggregation_item_id)
+        layer_url = await (
+            self._resolve_layer_url(aggregation_item_id)
+            if layer_index is None
+            else self._resolve_layer_url(aggregation_item_id, layer_index)
+        )
         meta = await self._fetch_layer_meta(
             layer_url, require_fields=(group_by_field,)
         )
@@ -5585,6 +5673,9 @@ class ArcGISHubPlugin(DataPlugin):
             raise ToolInputError(
                 f"aggregation_item_id must point at a polygon layer "
                 f"(got geometryType={geom_type or 'unknown'!r})"
+                + await self._other_layers_hint(
+                    layer_url, "aggregation_layer_index"
+                )
             )
         field_names = {f.get("name") for f in meta.get("fields", [])}
         if group_by_field not in field_names:
@@ -6147,8 +6238,15 @@ class ArcGISHubPlugin(DataPlugin):
 
         # Fetch aggregation polygons first so we can validate the group field
         # name before paying for a source-layer fetch.
-        agg_polygons = await self._fetch_aggregation_polygons(
-            aggregation_item_id, group_by_field, agg_where
+        agg_index = self._item_index(args, "aggregation_layer_index")
+        agg_polygons = await (
+            self._fetch_aggregation_polygons(
+                aggregation_item_id, group_by_field, agg_where
+            )
+            if agg_index is None
+            else self._fetch_aggregation_polygons(
+                aggregation_item_id, group_by_field, agg_where, agg_index
+            )
         )
         if not agg_polygons:
             raise ToolInputError(
@@ -6157,7 +6255,9 @@ class ArcGISHubPlugin(DataPlugin):
             )
 
         # Fetch source features. Validate sum_fields exist.
-        source_url = await self._resolve_layer_url(source_item_id)
+        source_url = await self._item_layer_url(
+            args, source_item_id, "source_layer_index"
+        )
         source_meta = await self._fetch_layer_meta(
             source_url, require_fields=tuple(sum_fields)
         )
@@ -6728,8 +6828,12 @@ class ArcGISHubPlugin(DataPlugin):
             self.COVERAGE_TARGET_LIMIT,
         )
 
-        target_url = await self._resolve_layer_url(target_item_id)
-        overlay_url = await self._resolve_layer_url(overlay_item_id)
+        target_url = await self._item_layer_url(
+            args, target_item_id, "target_layer_index"
+        )
+        overlay_url = await self._item_layer_url(
+            args, overlay_item_id, "overlay_layer_index"
+        )
         target_meta = await self._fetch_layer_meta(
             target_url,
             require_fields=(target_id_field, target_area_field),
@@ -6742,11 +6846,17 @@ class ArcGISHubPlugin(DataPlugin):
             raise ToolInputError(
                 f"target_item_id must be a polygon layer (got "
                 f"geometryType={target_meta.get('geometryType')!r})"
+                + await self._other_layers_hint(
+                    target_url, "target_layer_index"
+                )
             )
         if overlay_meta.get("geometryType") not in poly_types:
             raise ToolInputError(
                 f"overlay_item_id must be a polygon layer (got "
                 f"geometryType={overlay_meta.get('geometryType')!r})"
+                + await self._other_layers_hint(
+                    overlay_url, "overlay_layer_index"
+                )
             )
 
         # Projection the stored Shape__Area values live in. MOA hosted
@@ -7192,7 +7302,12 @@ class ArcGISHubPlugin(DataPlugin):
                     ),
                 }
             )
-        tmeta = await self._safe_layer_meta(target_item_id)
+        target_index = self._item_index(args, "target_layer_index")
+        tmeta = await (
+            self._safe_layer_meta(target_item_id)
+            if target_index is None
+            else self._safe_layer_meta(target_item_id, target_index)
+        )
         cov_pct = tmeta.get("coverage_pct")
         if cov_pct is not None and cov_pct < self.COVERAGE_THRESHOLD:
             caveats.append(
@@ -7337,7 +7452,16 @@ class ArcGISHubPlugin(DataPlugin):
 
         # Resolve the container polygon(s) up-front so we can report a
         # friendly 0-match error instead of silently returning no records.
-        container_url = await self._resolve_layer_url(container_item_id)
+        container_url = await self._item_layer_url(
+            args, container_item_id, "container_layer_index"
+        )
+        source_index = self._item_index(args, "source_layer_index")
+        container_index = self._item_index(args, "container_layer_index")
+        layer_kwargs: Dict[str, Any] = {}
+        if source_index is not None:
+            layer_kwargs["layer_index"] = source_index
+        if container_index is not None:
+            layer_kwargs["filter_layer_index"] = container_index
         container_meta = await self._fetch_layer_meta(container_url)
         geom_type = container_meta.get("geometryType", "")
         if geom_type not in (
@@ -7347,6 +7471,9 @@ class ArcGISHubPlugin(DataPlugin):
             raise ToolInputError(
                 f"container_item_id must point at a polygon layer "
                 f"(got geometryType={geom_type or 'unknown'!r})"
+                + await self._other_layers_hint(
+                    container_url, "container_layer_index"
+                )
             )
 
         count_resp = await self._send("get",
@@ -7432,8 +7559,13 @@ class ArcGISHubPlugin(DataPlugin):
                 return_geometry=return_geometry,
                 info=overflow,
                 edge_tolerance=True,
+                **layer_kwargs,
             ),
-            self._safe_layer_meta(source_item_id),
+            (
+                self._safe_layer_meta(source_item_id)
+                if source_index is None
+                else self._safe_layer_meta(source_item_id, source_index)
+            ),
         )
 
         city = self.plugin_config.city_name
@@ -7764,7 +7896,13 @@ class ArcGISHubPlugin(DataPlugin):
         # "all of them". A weak model occasionally picks the same
         # layer for both args when reasoning is muddled; refuse fast
         # so we don't waste a spatial loop and confuse the user.
-        if source_item_id == classification_item_id:
+        span_source_index = self._item_index(args, "source_layer_index")
+        span_cls_index = self._item_index(args, "classification_layer_index")
+        # Two layers of one service are different layers (school points
+        # against the attendance areas published beside them).
+        if source_item_id == classification_item_id and (
+            span_source_index or 0
+        ) == (span_cls_index or 0):
             raise ToolInputError(
                 "source_item_id and classification_item_id are the "
                 "same layer. Self-intersection is meaningless -- "
@@ -7776,9 +7914,11 @@ class ArcGISHubPlugin(DataPlugin):
                 "right item IDs for each side."
             )
 
-        source_url = await self._resolve_layer_url(source_item_id)
-        classification_url = await self._resolve_layer_url(
-            classification_item_id
+        source_url = await self._item_layer_url(
+            args, source_item_id, "source_layer_index"
+        )
+        classification_url = await self._item_layer_url(
+            args, classification_item_id, "classification_layer_index"
         )
         cls_meta = await self._fetch_layer_meta(
             classification_url, require_fields=(classification_field,)
@@ -7792,7 +7932,13 @@ class ArcGISHubPlugin(DataPlugin):
                 f"classification_item_id must point at a polygon "
                 f"layer (got geometryType={cls_geom or 'unknown'!r}). "
                 f"Spanning analysis needs polygons to define the "
-                f"distinct regions a source feature might cross."
+                f"distinct regions a source feature might cross"
+                + (
+                    await self._other_layers_hint(
+                        classification_url, "classification_layer_index"
+                    )
+                    or "."
+                )
             )
         cls_field_names = {
             f.get("name") for f in cls_meta.get("fields", [])
@@ -8802,7 +8948,7 @@ class ArcGISHubPlugin(DataPlugin):
             ) from exc
         floor = minimum
         if floor is None:
-            floor = 0 if name == "layer_index" else 1
+            floor = 0 if name.endswith("layer_index") else 1
         if value < floor:
             raise ToolInputError(
                 f"{name} must be at least {floor} (got {value})"
@@ -9741,6 +9887,22 @@ class ArcGISHubPlugin(DataPlugin):
                 and "layer_index" not in props
             ):
                 props["layer_index"] = dict(self.LAYER_INDEX_PROPERTY)
+            for index_arg, item_arg in self.ITEM_LAYER_INDEX_ARGS.get(
+                tool.name, ()
+            ):
+                if isinstance(props, dict) and index_arg not in props:
+                    props[index_arg] = {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": (
+                            f"Which layer of the {item_arg} service to "
+                            f"use (default 0). A service can hold "
+                            f"several layers -- e.g. school points in "
+                            f"layer 0 and attendance areas in layers "
+                            f"1-3. get_layer_schema and "
+                            f"search_layers_by_field give the indexes."
+                        ),
+                    }
         # Every tool in this plugin is read-only and reaches out to external
         # ArcGIS services, so advertise the MCP safety hints uniformly. This
         # lets clients (e.g. M365 Copilot) treat them as safe and skip
@@ -10940,14 +11102,26 @@ class ArcGISHubPlugin(DataPlugin):
                 for name, props in self._arg_types.items()
                 if "layer_index" in props
             )
+            own = [
+                index_arg
+                for index_arg, _ in self.ITEM_LAYER_INDEX_ARGS.get(
+                    tool_name, ()
+                )
+                if index_arg in declared
+            ]
+            if len(own) > 1:
+                # Two items, so a bare layer_index would not say which.
+                raise ToolInputError(
+                    f"{tool_name} works on two layers, so it takes one "
+                    f"index for each instead of layer_index: "
+                    f"{' and '.join(own)}. Pass the one for the item "
+                    f"whose layer you mean."
+                )
             raise ToolInputError(
                 f"{tool_name} does not take layer_index: it reads the "
                 f"layer each item id itself points at, which is layer 0 "
                 f"for a service that holds several. layer_index works "
-                f"on: {', '.join(takes)}. To use another layer here, "
-                f"look for a portal item that publishes that layer on "
-                f"its own (find_gis_content), or answer the question "
-                f"with spatial_query_polygon, which takes layer_index."
+                f"on: {', '.join(takes)}."
             )
         return cleaned
 
@@ -11301,6 +11475,9 @@ class ArcGISHubPlugin(DataPlugin):
                         units=arguments.get("units", "meters"),
                         info=overflow,
                         layer_index=layer_index,
+                        filter_layer_index=self._item_index(
+                            arguments, "filter_layer_index"
+                        ),
                     ),
                     self._safe_layer_meta(item_id, layer_index),
                 )
@@ -11390,6 +11567,27 @@ class ArcGISHubPlugin(DataPlugin):
                         error_message=f"Unknown tool: {tool_name}",
                     )
                 text, structured = extra
+
+            # Which layer of each item was read, for the tools that take
+            # two: an item that is a multi-layer service read at its
+            # default layer says so, and names the argument that picks
+            # another.
+            item_notes: List[Dict[str, Any]] = []
+            for index_arg, item_arg in self.ITEM_LAYER_INDEX_ARGS.get(
+                tool_name, ()
+            ):
+                item_ref = str(arguments.get(item_arg) or "").strip()
+                if not item_ref:
+                    continue
+                item_notes.extend(
+                    await self._layer_notes(
+                        item_ref,
+                        self._item_index(arguments, index_arg),
+                        index_arg=index_arg,
+                    )
+                )
+            if item_notes:
+                text = self._add_caveats(text, structured, item_notes)
 
             return ToolResult(
                 content=[

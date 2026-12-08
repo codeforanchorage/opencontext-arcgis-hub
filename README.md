@@ -112,6 +112,21 @@ not format-clean.
 
 ## Releases
 
+**1.5.6** — the tools that work on two layers take a layer index for
+each item: `source_layer_index` / `aggregation_layer_index`
+(`aggregate_by_polygon`), `target_layer_index` / `overlay_layer_index`
+(`coverage_by_polygon`), `source_layer_index` / `container_layer_index`
+(`filter_by_polygon`), `source_layer_index` /
+`classification_layer_index` (the spanning tool) and
+`filter_layer_index` (`spatial_query_polygon`). Until now they read
+layer 0 of each service, so a schools service whose layer 0 is the
+school points could not have its attendance areas (layers 1-3)
+aggregated into, filtered by or spanned at all. An item read at its
+default layer of a multi-layer service carries an `other_layers` caveat
+naming the argument, and "must point at a polygon layer" lists the
+service's other layers. Two layers of one service are no longer refused
+as a layer against itself.
+
 **1.5.5** — one regression from 1.5.3 and the findings left over from
 the review of 1.4.1, each reproduced first:
 
