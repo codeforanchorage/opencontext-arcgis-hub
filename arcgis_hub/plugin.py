@@ -333,9 +333,16 @@ class ArcGISHubPlugin(DataPlugin):
         ``group:X AND parks OR trails`` matches every item about
         trails, in the group or not. Wrapped, it stays inside the
         scope. The caller's own parentheses are dropped so they cannot
-        close the wrapper early.
+        close the wrapper early, and colons so no word becomes a field
+        qualifier.
         """
-        cleaned = query.replace("(", " ").replace(")", " ").strip()
+        # A colon makes the word before it a field name to the portal
+        # ("zoning: R-1" searches a field called zoning, which matches
+        # nothing), so it is dropped too.
+        cleaned = (
+            query.replace("(", " ").replace(")", " ").replace(":", " ")
+        )
+        cleaned = " ".join(cleaned.split())
         return f"({cleaned})" if cleaned else ""
 
     async def _search_gallery(
@@ -2651,6 +2658,8 @@ class ArcGISHubPlugin(DataPlugin):
     # when it is at least this large; smaller leftovers are the corners
     # the shrink rounds off.
     EDGE_TOLERANCE_KEEP_M2 = 25.0
+    # ... and shrunk by this much instead of the full tolerance.
+    EDGE_TOLERANCE_NARROW_M = 2.0
     EDGE_TOLERANCE_REGROW_SLACK_M = 0.25
     _POINT_GEOMETRY_TYPES = frozenset(
         {"esriGeometryPoint", "esriGeometryMultipoint"}
@@ -2668,10 +2677,10 @@ class ArcGISHubPlugin(DataPlugin):
 
         What is narrower than twice the distance vanishes when shrunk:
         a 50-ft lot zoned on its own, the neck of a flag-shaped zone.
-        Those pieces are kept at their full outline (see
-        EDGE_TOLERANCE_KEEP_M2), so a feature in one still matches it:
-        better a generous test there than an area that can match
-        nothing.
+        Those pieces are kept (see EDGE_TOLERANCE_KEEP_M2), shrunk by
+        the much smaller EDGE_TOLERANCE_NARROW_M, so a feature in one
+        still matches it while a feature that merely shares its edge
+        does not.
         """
         pts = [
             pt
@@ -2741,11 +2750,23 @@ class ArcGISHubPlugin(DataPlugin):
                 pyclipper.PFT_NONZERO,
             )
             keep_cm2 = cls.EDGE_TOLERANCE_KEEP_M2 * 1e4
-            solution = list(solution) + [
+            narrow = [
                 path
                 for path in lost
                 if abs(pyclipper.Area(path)) >= keep_cm2
             ]
+            if narrow and cls.EDGE_TOLERANCE_NARROW_M > 0:
+                # Kept, but not at full outline: a feature that only
+                # shares an edge with a narrow piece must not count as
+                # in it either. Measured on Anchorage's 517 PLI parcels,
+                # full-outline pieces added 15 "split-zoned" parcels of
+                # which 14 touched the second zone along an edge only.
+                thin = pyclipper.PyclipperOffset()
+                thin.AddPaths(
+                    narrow, pyclipper.JT_MITER, pyclipper.ET_CLOSEDPOLYGON
+                )
+                narrow = thin.Execute(-cls.EDGE_TOLERANCE_NARROW_M * 100.0)
+            solution = list(solution) + list(narrow)
         except pyclipper.ClipperException:
             return None
         out: List[List[List[float]]] = []
@@ -2970,7 +2991,41 @@ class ArcGISHubPlugin(DataPlugin):
     async def _find_gis_content(
         self, args: Dict[str, Any]
     ) -> Tuple[str, Dict[str, Any]]:
-        """Combined search: gallery + spatial layers."""
+        """Combined search: gallery + spatial layers.
+
+        A topic written "subject: value" ("zoning: R-1") is searched by
+        its subject. The portal reads a colon as a field qualifier, so
+        the whole text matched nothing, and with the colon merely
+        dropped the value still had to appear in a layer's description
+        -- either way the zoning layer was not found.
+        """
+        topic = str(args.get("topic") or "").strip()
+        head, colon, tail = topic.partition(":")
+        if not colon or not head.strip() or not tail.strip():
+            return await self._find_gis_content_for(args)
+        subject, value = head.strip(), " ".join(tail.split())
+        text, structured = await self._find_gis_content_for(
+            {**args, "topic": subject}
+        )
+        text = self._add_caveat(
+            text,
+            structured,
+            {
+                "code": "topic_subject_only",
+                "message": (
+                    f"Searched for '{subject}' only. '{value}' reads as "
+                    f"a value inside a layer rather than a layer's "
+                    f"subject: find the layer here, then filter on the "
+                    f"value with query_data (get_distinct_values shows "
+                    f"how the layer spells it)."
+                ),
+            },
+        )
+        return text, structured
+
+    async def _find_gis_content_for(
+        self, args: Dict[str, Any]
+    ) -> Tuple[str, Dict[str, Any]]:
         topic = args.get("topic", "").strip()
         if not topic:
             raise ToolInputError(
@@ -4930,6 +4985,18 @@ class ArcGISHubPlugin(DataPlugin):
     # that projection, so a raw Shape__Area read as real area is wrong by
     # roughly a factor of four.
     _WEB_MERCATOR_WKIDS = frozenset({3857, 102100, 102113})
+    # Shape__Area, Shape_Area, SHAPE.AREA, Shape.STArea(), st_area(shape)
+    _SHAPE_AREA_FIELD_RE = re.compile(
+        r"^(shape[._]*(st)?_?area(\(\))?|st_?area\(shape\))$",
+        re.IGNORECASE,
+    )
+
+    @classmethod
+    def _is_shape_area_field(cls, name: str) -> bool:
+        """Is this the area the service computes from the geometry (in
+        the layer's projection), as opposed to an attribute someone
+        typed in?"""
+        return bool(cls._SHAPE_AREA_FIELD_RE.match((name or "").strip()))
 
     @classmethod
     def _layer_wkid(cls, meta: Dict[str, Any]) -> Optional[int]:
@@ -6121,7 +6188,22 @@ class ArcGISHubPlugin(DataPlugin):
         source_geom_type = source_meta.get("geometryType", "")
 
         # Request only the fields we need + geometry.
-        out_fields = ",".join(sum_fields) if sum_fields else "OBJECTID"
+        # Count-only still has to ask for some field. The object-id
+        # field is not always called OBJECTID (FID, OBJECTID_1, ...);
+        # asking for a name the layer lacks failed the whole call.
+        out_fields = (
+            ",".join(sum_fields)
+            if sum_fields
+            else self._oid_field_name(source_meta)
+            or next(
+                (
+                    f.get("name")
+                    for f in source_meta.get("fields", [])
+                    if f.get("name")
+                ),
+                "*",
+            )
+        )
         source_features = await self._paged_geojson_fetch(
             source_url,
             where=validated_source_where,
@@ -6672,6 +6754,33 @@ class ArcGISHubPlugin(DataPlugin):
         # see _true_area_m2.
         target_wkid = self._layer_wkid(target_meta)
         overlay_wkid = self._layer_wkid(overlay_meta)
+        # Only a geometry-derived area (Shape__Area, Shape.STArea()) is
+        # in the layer's projection. An attribute such as an assessor's
+        # Lot_Size is in whatever unit its publisher chose, which this
+        # tool cannot know: treated as projected area it was "corrected"
+        # by cos^2(lat) and compared with square metres (a lot 21%
+        # covered read as 8.6%).
+        target_is_shape = self._is_shape_area_field(target_area_field)
+        overlay_is_shape = self._is_shape_area_field(overlay_area_field)
+        if target_is_shape != overlay_is_shape:
+            attr, shape = (
+                (overlay_area_field, target_area_field)
+                if target_is_shape
+                else (target_area_field, overlay_area_field)
+            )
+            raise ToolInputError(
+                f"`{attr}` is an attribute whose units this tool cannot "
+                f"know, and `{shape}` is the geometry's own area in the "
+                f"layer's projection, so a percentage of one over the "
+                f"other would compare unlike units. Use the geometry "
+                f"area on both sides (the default, 'Shape__Area'): the "
+                f"result then reports true square feet, which is what "
+                f"an assessor's lot size is compared with."
+            )
+        if not target_is_shape:
+            # Both are attributes: their ratio stands if they share a
+            # unit, and no projection applies to either.
+            target_wkid = overlay_wkid = None
 
         target_fields = {
             f.get("name"): f for f in target_meta.get("fields", [])
@@ -7007,12 +7116,25 @@ class ArcGISHubPlugin(DataPlugin):
                 {
                     "code": "area_units_uncorrected",
                     "message": (
-                        f"Raw areas are the layers' stored "
-                        f"{target_area_field} / {overlay_area_field} in the "
-                        f"layer's own projection -- NOT square feet or "
-                        f"square metres, and not comparable to assessor "
-                        f"figures. The coverage percentage is still valid: "
-                        f"the projection cancels in the ratio."
+                        (
+                            f"Raw areas are the layers' stored "
+                            f"{target_area_field} / {overlay_area_field} "
+                            f"in the layer's own projection -- NOT square "
+                            f"feet or square metres, and not comparable "
+                            f"to assessor figures. The coverage "
+                            f"percentage is still valid: the projection "
+                            f"cancels in the ratio."
+                        )
+                        if target_is_shape
+                        else (
+                            f"{target_area_field} and "
+                            f"{overlay_area_field} are attributes, used "
+                            f"as stored: their units are whatever the "
+                            f"publisher chose. The coverage percentage "
+                            f"is valid only if both are in the same "
+                            f"unit; check the field descriptions with "
+                            f"get_layer_schema."
+                        )
                     ),
                 }
             )
@@ -7350,6 +7472,7 @@ class ArcGISHubPlugin(DataPlugin):
                     "returned": 0,
                     "total_count": 0,
                     "truncated": False,
+                    "complete": True,
                 },
                 "rows": [],
                 "caveats": edge_caveats,
@@ -7375,6 +7498,9 @@ class ArcGISHubPlugin(DataPlugin):
                 "container_polygons_matched": matched_polygons,
             }
         )
+        # A page that was not cut is the whole answer; without this a
+        # two-row result read "total_count: null, complete: false".
+        self._mark_whole_page(structured, overflow)
         for caveat in edge_caveats:
             structured["caveats"].append(caveat)
             body += f"\n\n_{caveat['message']}_"
@@ -7536,6 +7662,44 @@ class ArcGISHubPlugin(DataPlugin):
                 f"(case-sensitive)._"
             )
         lines.append("")
+        is_date = any(
+            f.get("name") == field and f.get("type") == "esriFieldTypeDate"
+            for f in meta.get("fields", [])
+        )
+        if is_date:
+            # A date is stored as milliseconds since 1970. Printed bare
+            # (1714521600000) nobody reads it as a date, and pasted into
+            # a WHERE as told it matches nothing.
+            example = self._ms_to_iso_smart(values[0])
+            day = str(example)[:10]
+            for v in values:
+                lines.append(f"- {self._ms_to_iso_smart(v)}  (stored as `{v}`)")
+            lines += [
+                "",
+                "---",
+                "**NEXT STEP:** this is a DATE field. The layer stores "
+                "each date as milliseconds since 1970 (shown in "
+                "brackets, and in the structured `values`); a WHERE "
+                "clause takes a date literal instead, not that number.",
+                f"Example: `query_data(item_id='{item_id}', "
+                f"where=\"{field} >= DATE '{day}'\", limit=1)`. Times "
+                "are UTC.",
+            ]
+            structured = _structured(values, bool(capped_note))
+            structured["caveats"].append(
+                {
+                    "code": "date_values",
+                    "count": len(values),
+                    "message": (
+                        f"`{field}` is a date field: the values are "
+                        f"milliseconds since 1970-01-01 UTC (the first "
+                        f"is {example}). In a WHERE clause write a date "
+                        f"literal, e.g. {field} >= DATE '{day}', not "
+                        f"the number."
+                    ),
+                }
+            )
+            return "\n".join(lines), structured
         for v in values:
             lines.append(f"- `{v}`")
         lines += [
@@ -7926,21 +8090,40 @@ class ArcGISHubPlugin(DataPlugin):
         rate_limited = False
         timed_out = False
 
+        # Each (value, area as drawn) that was queried, for the second
+        # look below.
+        units: List[Tuple[Any, Dict[str, Any]]] = []
+
         async def query_geometry(
-            value: Any, esri_geom: Dict[str, Any]
+            value: Any,
+            esri_geom: Dict[str, Any],
+            only_ids: Optional[List[Any]] = None,
         ) -> None:
+            """Add ``value`` to every source feature reaching into the
+            shrunk area; with ``only_ids``, to those of them the area as
+            drawn contains outright."""
             nonlocal skipped_polys, rate_limited, timed_out
+            if only_ids is None:
+                units.append((value, esri_geom))
             params = {
                 "where": source_where,
                 "geometry": json.dumps(
-                    esri_geom, separators=(",", ":")
+                    esri_geom if only_ids is not None else inset(esri_geom),
+                    separators=(",", ":"),
                 ),
                 "geometryType": "esriGeometryPolygon",
-                "spatialRel": "esriSpatialRelIntersects",
+                # Contains: the query polygon contains the feature.
+                "spatialRel": (
+                    "esriSpatialRelContains"
+                    if only_ids is not None
+                    else "esriSpatialRelIntersects"
+                ),
                 "inSR": "4326",
                 "returnIdsOnly": "true",
                 "f": "json",
             }
+            if only_ids is not None:
+                params["objectIds"] = ",".join(map(str, only_ids))
             async with sem:
                 try:
                     resp = await self._send("post",
@@ -8013,7 +8196,7 @@ class ArcGISHubPlugin(DataPlugin):
                     "spatialReference": {"wkid": 4326},
                 }
                 skipped_polys += skipped_in_value
-                await query_geometry(value, inset(combined))
+                await query_geometry(value, combined)
                 return
             # Combined too big -- fall back to per-polygon for this
             # value. Rare, but real for sprawling zone categories.
@@ -8024,7 +8207,7 @@ class ArcGISHubPlugin(DataPlugin):
                 except ValueError:
                     skipped_polys += 1
                     continue
-                await query_geometry(value, inset(esri))
+                await query_geometry(value, esri)
 
         await asyncio.gather(
             *[
@@ -8032,6 +8215,41 @@ class ArcGISHubPlugin(DataPlugin):
                 for v, gs in by_value.items()
             ]
         )
+
+        # Second look, for what the shrunk areas cannot see: a source
+        # feature narrower than twice the tolerance (a 40-ft lot) that
+        # lies wholly inside one area never reaches its shrunk interior
+        # and so touched no value at all. Ask, for the features still
+        # without a value, which area as drawn contains them outright.
+        # A feature outside every area costs these queries too, so the
+        # look is skipped when nothing is unmatched or the ids cannot
+        # be listed.
+        if edge_tolerance and units and not rate_limited and not timed_out:
+            unmatched: List[Any] = []
+            try:
+                resp = await self._send(
+                    "post",
+                    f"{source_url}/query",
+                    data={
+                        "where": source_where,
+                        "returnIdsOnly": "true",
+                        "f": "json",
+                    },
+                )
+                resp.raise_for_status()
+                all_ids = resp.json().get("objectIds") or []
+                unmatched = sorted(
+                    oid for oid in all_ids if oid not in src_to_values
+                )
+            except Exception:
+                unmatched = []
+            if unmatched:
+                await asyncio.gather(
+                    *[
+                        query_geometry(value, geom, only_ids=unmatched)
+                        for value, geom in list(units)
+                    ]
+                )
 
         qualifying = {
             oid: vals

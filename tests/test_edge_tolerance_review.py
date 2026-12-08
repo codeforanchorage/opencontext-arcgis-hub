@@ -2,7 +2,9 @@
 and the reload caveat.
 
 - Shrinking a multi-part area deleted any part narrower than 16 m: a
-  50-ft lot zoned on its own could match nothing.
+  50-ft lot zoned on its own could match nothing. (Such a part is kept,
+  shrunk by 2 m: kept at full outline, as first released, it matched
+  every neighbour sharing its edge.)
 - filter_by_polygon tested the shrunk area only, so a small feature
   wholly inside the area but near its edge (a garage in the corner of a
   lot) was left out, with no caveat when that emptied the result.
@@ -61,15 +63,17 @@ class TestNarrowPartsSurviveTheInset:
         out = ExamplePlugin._inset_esri_rings([_rect(0, 0, 100, 100)], 8.0)
         assert _areas(out) == pytest.approx([84 * 84], abs=10)
 
-    def test_a_narrow_separate_part_keeps_its_outline(self):
+    def test_a_narrow_separate_part_is_kept(self):
         out = ExamplePlugin._inset_esri_rings(
             [_rect(0, 0, 100, 100), _rect(200, 0, 15.24, 42)], 8.0
         )
         small, big = _areas(out)
         assert big == pytest.approx(84 * 84, abs=10)
-        assert small == pytest.approx(15.24 * 42, abs=5)
+        # Kept, shrunk by the small EDGE_TOLERANCE_NARROW_M (2 m) so a
+        # neighbour sharing its edge is not in it.
+        assert small == pytest.approx(11.24 * 38, abs=5)
 
-    def test_a_narrow_neck_keeps_its_outline(self):
+    def test_a_narrow_neck_is_kept(self):
         flag = _ring(
             [(0, 0), (100, 0), (100, 100), (56, 100), (56, 160),
              (44, 160), (44, 100), (0, 100), (0, 0)]
@@ -77,7 +81,19 @@ class TestNarrowPartsSurviveTheInset:
         out = ExamplePlugin._inset_esri_rings([flag], 8.0)
         small, big = _areas(out)
         assert big == pytest.approx(84 * 84, abs=10)
-        assert small == pytest.approx(12 * 60, abs=10)
+        assert small == pytest.approx(8 * 55.75, abs=15)
+
+    def test_a_kept_narrow_piece_does_not_reach_its_own_edge(self):
+        """At full outline a narrow piece matched every neighbour that
+        shared its edge: of 15 Anchorage parcels this added as
+        "split-zoned", 14 touched the second zone along an edge only."""
+        out = ExamplePlugin._inset_esri_rings(
+            [_rect(0, 0, 100, 100), _rect(200, 0, 15.24, 42)], 8.0
+        )
+        piece = min(out, key=_area_m2)
+        xs = [(p[0] + 149.9) * KX for p in piece]
+        assert min(xs) == pytest.approx(202.0, abs=0.3)
+        assert max(xs) == pytest.approx(213.24, abs=0.3)
 
     def test_rounded_corners_are_not_kept_as_parts(self):
         # An L: its inner corner and outer corners lose a little to the

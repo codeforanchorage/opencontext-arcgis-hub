@@ -112,6 +112,39 @@ not format-clean.
 
 ## Releases
 
+**1.5.5** — one regression from 1.5.3 and the findings left over from
+the review of 1.4.1, each reproduced first:
+
+- **Regression.** 1.5.3 kept narrow pieces of an area at their full
+  outline, which matched every neighbour sharing their edge: of
+  Anchorage's 517 PLI parcels it reported 44 as split-zoned instead of
+  29, and of the 15 added, 14 overlapped the second zone by under 1% of
+  their area (measured on full-precision geometry). Narrow pieces are
+  now kept shrunk by 2 m; the count is 29 again.
+- `find_features_spanning_classifications` takes a second look at
+  source features that touched no value and counts each in the area
+  that contains it outright, so a lot narrower than 16 m is no longer
+  without a zone.
+- `filter_by_polygon` reports `complete: true` and a total for a result
+  that was not cut.
+- `coverage_by_polygon` treated any area field as the layer's projected
+  geometry area: with an assessor's `Lot_Size` as the denominator a lot
+  21.4% covered read as 8.6%. An attribute against the geometry area is
+  refused; two attributes are compared as stored and labelled so.
+- Count-only `aggregate_by_polygon` asked for a field named `OBJECTID`,
+  which fails on a layer whose id field is `FID`.
+- `find_gis_content` with a topic written "zoning: R-1" found nothing
+  (the portal reads a colon as a field qualifier). It searches the
+  subject and says the value is a filter for `query_data`.
+- The WHERE validator refused valid ArcGIS SQL: `SUBSTRING(f FROM n
+  FOR m)`, `TRIM(BOTH ' ' FROM f)`, `TRUNCATE(f, n)`, `LOG10`, `SIGN`,
+  the trigonometric functions, `CURRENT_USER`, `DOUBLE PRECISION`,
+  `N'...'` literals and dotted field names. A bare `FROM` or
+  `TRUNCATE` is still refused.
+- `get_distinct_values` on a date field printed epoch milliseconds and
+  advised pasting them into `field='<value>'`. It shows the dates and a
+  `DATE '...'` example; the structured values stay as stored.
+
 **1.5.4** — a tool that does not declare `layer_index` refuses it,
 naming the tools that take it. The polygon-analysis tools used to drop
 the argument and read layer 0, while a hint said it worked on "the other

@@ -162,7 +162,7 @@ class TestGalleryGroups:
         )
         await p._search_gallery("parks) OR (title:x", 5)
         assert p._run_search.await_args.args[0] == (
-            f"group:{GROUP_A} AND (parks  OR  title:x)"
+            f"group:{GROUP_A} AND (parks OR title x)"
         )
 
     @pytest.mark.asyncio

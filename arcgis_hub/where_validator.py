@@ -65,6 +65,23 @@ class WhereValidator:
         re.IGNORECASE,
     )
 
+    # The other standard uses of FROM, and the one of TRUNCATE:
+    # SUBSTRING(<field> FROM <n> [FOR <m>]),
+    # TRIM([BOTH|LEADING|TRAILING] ['<chars>'] FROM <field>) and
+    # TRUNCATE(<number>, <places>). Each is matched inside one pair of
+    # parentheses with none nested, on the copy whose string literals
+    # are already blanked to '', and blanked like EXTRACT above. A FROM
+    # or TRUNCATE anywhere else is still refused, and a subquery inside
+    # the call still needs SELECT, which stays forbidden.
+    _SUBSTRING_FROM_RE = re.compile(
+        r"\bSUBSTRING\s*\(\s*[^()]*?\sFROM\b", re.IGNORECASE
+    )
+    _TRIM_FROM_RE = re.compile(
+        r"\bTRIM\s*\(\s*(?:(?:BOTH|LEADING|TRAILING)\b\s*)?(?:''\s*)?FROM\b",
+        re.IGNORECASE,
+    )
+    _TRUNCATE_CALL_RE = re.compile(r"\bTRUNCATE\s*\(", re.IGNORECASE)
+
     MAX_LENGTH = 2000
 
     @staticmethod
@@ -149,9 +166,13 @@ class WhereValidator:
                     f"clause"
                 )
 
-        masked_upper = cls._EXTRACT_FROM_RE.sub(
-            "EXTRACT(", masked
-        ).upper()
+        masked_upper = cls._EXTRACT_FROM_RE.sub("EXTRACT(", masked)
+        masked_upper = cls._SUBSTRING_FROM_RE.sub(
+            "SUBSTRING(", masked_upper
+        )
+        masked_upper = cls._TRIM_FROM_RE.sub("TRIM(", masked_upper)
+        masked_upper = cls._TRUNCATE_CALL_RE.sub("TRUNC(", masked_upper)
+        masked_upper = masked_upper.upper()
         for keyword in cls.FORBIDDEN_KEYWORDS:
             if re.search(rf"\b{keyword}\b", masked_upper):
                 raise ToolInputError(
@@ -185,14 +206,27 @@ class WhereValidator:
             "REAL", "NUMERIC", "DECIMAL", "VARCHAR", "CHAR", "STRING",
             "TEXT", "BOOLEAN", "DATETIME",
             "ABS", "ROUND", "CEIL", "CEILING", "FLOOR",
+            # The rest of ArcGIS standardized SQL: these read as unknown
+            # field names and a valid clause was refused.
+            "SIGN", "TRUNCATE", "LOG", "LOG10",
+            "SIN", "COS", "TAN", "ASIN", "ACOS", "ATAN",
+            "CURRENT_USER", "BOTH", "LEADING", "TRAILING", "FOR",
+            "PRECISION",
             "MIN", "MAX", "SUM", "AVG", "COUNT", "STDDEV",
             "ANY", "ALL", "SOME", "DISTINCT",
         }
     )
 
-    _STRING_LITERAL_RE = re.compile(r"'(?:[^']|'')*'")
+    # A literal, with the N prefix of a Unicode one (N'Muldoon'), which
+    # otherwise read as a field called N.
+    _STRING_LITERAL_RE = re.compile(r"(?:\bN)?'(?:[^']|'')*'")
     _NUM_LITERAL_RE = re.compile(r"\b\d+(?:\.\d+)?\b")
-    _IDENT_RE = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]*\b")
+    # A dotted name is one identifier: a joined or enterprise layer
+    # names its fields "dbo.Parcels.OWNER", which used to be checked as
+    # three fields and refused.
+    _IDENT_RE = re.compile(
+        r"\b[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*\b"
+    )
 
     # Closing sentence of an unknown-field error: where the caller can
     # see the real field names. The default names the tool every
