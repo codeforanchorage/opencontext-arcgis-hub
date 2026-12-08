@@ -1961,6 +1961,29 @@ class ArcGISHubPlugin(DataPlugin):
             ]
         return [f.get("attributes", {}) for f in features]
 
+    def _buffer_args(
+        self, distance: Any, units: Optional[str]
+    ) -> Tuple[Optional[float], Optional[str]]:
+        """(distance, Esri unit) for a server-side buffer, or (None,
+        None) when no distance (or zero) was given."""
+        if distance is None or str(distance) == "":
+            return None, None
+        try:
+            value = float(distance)
+        except (TypeError, ValueError) as exc:
+            raise ToolInputError(
+                f"distance must be a number (got {distance!r})"
+            ) from exc
+        if not math.isfinite(value) or value < 0:
+            raise ToolInputError(
+                f"distance must be a finite number >= 0 (got {distance!r})"
+            )
+        if value == 0:
+            return None, None  # no buffer; treat as exact
+        return value, self._ESRI_LINEAR_UNITS[
+            self._normalize_linear_unit(units)
+        ]
+
     async def spatial_query_point(
         self,
         resource_id: str,
@@ -1970,8 +1993,12 @@ class ArcGISHubPlugin(DataPlugin):
         limit: int = 10,
         info: Optional[Dict[str, Any]] = None,
         layer_index: Optional[int] = None,
+        distance: Any = None,
+        units: Optional[str] = "meters",
     ) -> List[Dict[str, Any]]:
-        """Find polygon features in a Feature Service that contain a point.
+        """Find polygon features in a Feature Service that contain a point,
+        or -- with ``distance`` -- features of any geometry type within
+        that distance of it ("which trails are within 500 feet of here").
 
         Uses ArcGIS REST spatialRel=Intersects with a point geometry in
         WGS84 (EPSG:4326). Input SR is pinned server-side so callers
@@ -1985,6 +2012,7 @@ class ArcGISHubPlugin(DataPlugin):
             raise ToolInputError(f"limit must be at least 1 (got {limit})")
 
         lon_f, lat_f = self._validate_lonlat(lon, lat)
+        buffer_distance, esri_units = self._buffer_args(distance, units)
 
         item = await self.get_dataset(resource_id)
         service_url = item.get("url", "")
@@ -2013,15 +2041,21 @@ class ArcGISHubPlugin(DataPlugin):
         # Pre-check: layer must be polygon-type for point-in-polygon
         # to make sense. Fail loudly rather than silently returning
         # whatever Intersects happens to hit on a points/lines layer.
+        # With a distance the question is "what is near here", which
+        # any geometry type can answer.
         meta = await self._get_meta_json(service_url)
         geom_type = meta.get("geometryType", "")
-        if geom_type not in (
+        if buffer_distance is None and geom_type not in (
             "esriGeometryPolygon",
             "esriGeometryMultiPatch",
         ):
             raise ToolInputError(
-                f"spatial_query_point requires a polygon layer "
-                f"(layer geometryType is {geom_type or 'unknown'!r})"
+                f"spatial_query_point without a distance requires a "
+                f"polygon layer (layer geometryType is "
+                f"{geom_type or 'unknown'!r}): a point is almost never "
+                f"exactly on a line or another point. To find the "
+                f"features NEAR the point, pass distance (with units, "
+                f"e.g. distance=500, units='feet')"
                 + await self._other_layers_hint(service_url)
             )
 
@@ -2037,6 +2071,11 @@ class ArcGISHubPlugin(DataPlugin):
             "returnGeometry": "false",
             "f": "json",
         }
+        # Server-side buffer: ArcGIS widens the point by `distance`
+        # before testing Intersects.
+        if buffer_distance is not None:
+            params["distance"] = str(buffer_distance)
+            params["units"] = esri_units
 
         try:
             resp = await self._send("get", query_url, params=params)
@@ -2266,26 +2305,7 @@ class ArcGISHubPlugin(DataPlugin):
         if limit < 1:
             raise ToolInputError(f"limit must be at least 1 (got {limit})")
 
-        buffer_distance: Optional[float] = None
-        esri_units: Optional[str] = None
-        if distance is not None and str(distance) != "":
-            try:
-                buffer_distance = float(distance)
-            except (TypeError, ValueError) as exc:
-                raise ToolInputError(
-                    f"distance must be a number (got {distance!r})"
-                ) from exc
-            if not math.isfinite(buffer_distance) or buffer_distance < 0:
-                raise ToolInputError(
-                    f"distance must be a finite number >= 0 "
-                    f"(got {distance!r})"
-                )
-            if buffer_distance == 0:
-                buffer_distance = None  # no buffer; treat as exact
-            else:
-                esri_units = self._ESRI_LINEAR_UNITS[
-                    self._normalize_linear_unit(units)
-                ]
+        buffer_distance, esri_units = self._buffer_args(distance, units)
 
         if not filter_geometry and not filter_item_id:
             raise ToolInputError(
@@ -3013,9 +3033,9 @@ class ArcGISHubPlugin(DataPlugin):
         topic = str(args.get("topic") or "").strip()
         head, colon, tail = topic.partition(":")
         if not colon or not head.strip() or not tail.strip():
-            return await self._find_gis_content_for(args)
+            return await self._find_gis_content_or_synonym(args)
         subject, value = head.strip(), " ".join(tail.split())
-        text, structured = await self._find_gis_content_for(
+        text, structured = await self._find_gis_content_or_synonym(
             {**args, "topic": subject}
         )
         text = self._add_caveat(
@@ -3033,6 +3053,76 @@ class ArcGISHubPlugin(DataPlugin):
             },
         )
         return text, structured
+
+    # Words people use for a subject that the catalog files under
+    # another word. Tried only when the topic as given finds nothing:
+    # "landmarks" found nothing on a portal whose layer is "Historic
+    # Sites". A deployment adds its own by overriding this.
+    TOPIC_SYNONYMS: Dict[str, Tuple[str, ...]] = {
+        "landmark": ("historic",),
+        "landmarks": ("historic",),
+    }
+
+    @classmethod
+    def _topic_alternatives(cls, topic: str) -> List[str]:
+        """The topic with a word swapped for each of its synonyms."""
+        words = topic.split()
+        out: List[str] = []
+        for i, word in enumerate(words):
+            for other in cls.TOPIC_SYNONYMS.get(word.lower().strip(".,;"), ()):
+                swapped = words[:i] + [other] + words[i + 1 :]
+                alt = " ".join(
+                    dict.fromkeys(w for w in swapped if w)
+                )
+                if alt.lower() != topic.lower() and alt not in out:
+                    out.append(alt)
+        return out
+
+    async def _find_gis_content_or_synonym(
+        self, args: Dict[str, Any]
+    ) -> Tuple[str, Dict[str, Any]]:
+        """The search for the topic; when it has a known synonym and
+        finds nothing under its own name, the search for the synonym,
+        with a note saying so."""
+        topic = str(args.get("topic") or "").strip()
+        alternatives = self._topic_alternatives(topic) if topic else []
+        if not alternatives:
+            return await self._find_gis_content_for(args)
+
+        async def hits(text: str) -> bool:
+            try:
+                found = await asyncio.gather(
+                    self._search_gallery(text, 1),
+                    self._search_org_layers(
+                        text, self.LAYER_TYPES + self.DATA_TYPES, 1
+                    ),
+                )
+            except Exception:
+                return False
+            return any(found)
+
+        if await hits(topic):
+            return await self._find_gis_content_for(args)
+        for alt in alternatives:
+            if await hits(alt):
+                text, structured = await self._find_gis_content_for(
+                    {**args, "topic": alt}
+                )
+                text = self._add_caveat(
+                    text,
+                    structured,
+                    {
+                        "code": "topic_synonym",
+                        "message": (
+                            f"Nothing is catalogued under '{topic}'; "
+                            f"these are the results for '{alt}', a "
+                            f"related term. Check that a layer is what "
+                            f"the question means before using it."
+                        ),
+                    },
+                )
+                return text, structured
+        return await self._find_gis_content_for(args)
 
     async def _find_gis_content_for(
         self, args: Dict[str, Any]
@@ -7638,6 +7728,242 @@ class ArcGISHubPlugin(DataPlugin):
             body += f"\n\n_{caveat['message']}_"
         return header + body, structured
 
+    async def _count_by_field(
+        self, args: Dict[str, Any]
+    ) -> Tuple[str, Dict[str, Any]]:
+        """Records per value of one or two fields, in one request.
+
+        Built from production use: a client counting streets by owner
+        and maintainer made 14 calls, one count per value, because no
+        tool returned counts per value. Returns (text, structured); the
+        structured half conforms to COUNT_BY_FIELD_OUTPUT_SCHEMA.
+        """
+        item_id = self._validate_item_id(
+            (args.get("item_id") or "").strip()
+        )
+        fields = [
+            f.strip()
+            for f in str(args.get("group_by") or "").split(",")
+            if f.strip()
+        ]
+        fields = list(dict.fromkeys(fields))
+        if not fields:
+            raise ToolInputError(
+                "group_by is required: the field to count by, e.g. "
+                "group_by='Zoning_District'."
+            )
+        if len(fields) > self.COUNT_GROUP_FIELDS_MAX:
+            raise ToolInputError(
+                f"group_by takes at most {self.COUNT_GROUP_FIELDS_MAX} "
+                f"fields (got {len(fields)}: {', '.join(fields)})."
+            )
+        OutFieldsValidator.validate(",".join(fields))
+        limit = min(
+            self._int_arg(args, "limit", 50), self.COUNT_GROUPS_MAX
+        )
+        index = self._layer_index_arg(args)
+        layer_url = await (
+            self._resolve_layer_url(item_id)
+            if index is None
+            else self._resolve_layer_url(item_id, index)
+        )
+        meta = await self._fetch_layer_meta(
+            layer_url, require_fields=tuple(fields)
+        )
+        by_name = {
+            f.get("name"): f
+            for f in meta.get("fields", [])
+            if isinstance(f, dict) and f.get("name")
+        }
+        for f in fields:
+            if f not in by_name:
+                raise ToolInputError(
+                    f"group_by field {f!r} is not a field on this "
+                    f"layer. Call `get_layer_schema(item_id="
+                    f"'{item_id}')` to see valid names -- they are "
+                    f"CASE-SENSITIVE. Available: "
+                    f"{sorted(by_name)[:12]}..."
+                )
+        where = WhereValidator.validate(args.get("where") or "1=1")
+        WhereValidator.validate_against_schema(where, by_name)
+
+        # COUNT(<field>) skips NULLs, so count the object id, which is
+        # never null; a layer that declares none counts the first group
+        # field and says what that leaves out.
+        count_field = self._oid_field_name(meta)
+        counts_nulls = count_field is not None
+        resp = await self._send(
+            "post",
+            f"{layer_url}/query",
+            data={
+                "f": "json",
+                "where": where,
+                "groupByFieldsForStatistics": ",".join(fields),
+                "outStatistics": json.dumps(
+                    [
+                        {
+                            "statisticType": "count",
+                            "onStatisticField": count_field or fields[0],
+                            "outStatisticFieldName": "row_count",
+                        }
+                    ]
+                ),
+            },
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        if "error" in data:
+            err = data["error"]
+            raise RuntimeError(
+                "Count-by-field query failed: "
+                + self._rewrite_arcgis_error(
+                    err.get("message", "Unknown error"),
+                    err.get("details", []),
+                    resource_id=item_id,
+                    has_where=where != "1=1",
+                    where_clause=where,
+                )
+            )
+
+        quick = await self._get_layer_quick_meta(layer_url) or {}
+        date_fields = quick.get("date_fields") or set()
+        domains = quick.get("coded_domains") or {}
+
+        groups: List[Dict[str, Any]] = []
+        for feat in data.get("features") or []:
+            attrs = feat.get("attributes") or {}
+            # Servers differ on the case of the statistic's name.
+            n = next(
+                (v for k, v in attrs.items() if k.lower() == "row_count"),
+                None,
+            )
+            try:
+                count = int(n)
+            except (TypeError, ValueError):
+                continue
+            values = {f: self._scalar(attrs.get(f)) for f in fields}
+            labels: Dict[str, Any] = {}
+            for f, v in values.items():
+                if v is None:
+                    continue
+                if f in date_fields:
+                    labels[f] = self._ms_to_iso_smart(v)
+                elif v in (domains.get(f) or {}):
+                    labels[f] = domains[f][v]
+            row: Dict[str, Any] = {"values": values, "count": count}
+            if labels:
+                row["labels"] = labels
+            groups.append(row)
+
+        def shown(row: Dict[str, Any], f: str) -> str:
+            v = row["values"][f]
+            if v is None:
+                return "(no value)"
+            label = (row.get("labels") or {}).get(f)
+            return f"{label} (`{v}`)" if label is not None else f"`{v}`"
+
+        groups.sort(
+            key=lambda r: (
+                -r["count"],
+                [str(r["values"][f]) for f in fields],
+            )
+        )
+        server_cut = bool(data.get("exceededTransferLimit"))
+        rows = groups[:limit]
+        total = None if server_cut else sum(r["count"] for r in groups)
+        caveats: List[Dict[str, Any]] = []
+        if server_cut:
+            caveats.append(
+                {
+                    "code": "groups_incomplete",
+                    "count": len(groups),
+                    "message": (
+                        f"The layer returned only {len(groups):,} of "
+                        f"its groups, so the group count and total are "
+                        f"not known and the largest groups may be "
+                        f"missing. Narrow `where`, or group by a field "
+                        f"with fewer distinct values."
+                    ),
+                }
+            )
+        elif len(groups) > limit:
+            caveats.append(
+                {
+                    "code": "groups_capped",
+                    "limit": limit,
+                    "count": len(groups),
+                    "message": (
+                        f"Showing the {limit} largest of "
+                        f"{len(groups):,} groups. The total covers all "
+                        f"of them. Raise limit (max "
+                        f"{self.COUNT_GROUPS_MAX}) or narrow `where` "
+                        f"for the rest."
+                    ),
+                }
+            )
+        if not counts_nulls:
+            caveats.append(
+                {
+                    "code": "nulls_not_counted",
+                    "message": (
+                        f"This layer declares no object-id field, so "
+                        f"records were counted on `{fields[0]}`: "
+                        f"records where it is empty are not in the "
+                        f"counts."
+                    ),
+                }
+            )
+        structured = {
+            "query": {
+                "item_id": item_id,
+                "group_by": fields,
+                "where": where,
+                "limit": limit,
+            },
+            "summary": {
+                "groups": len(groups),
+                "returned": len(rows),
+                "total_records": total,
+                "truncated": server_cut or len(groups) > limit,
+            },
+            "rows": rows,
+            "caveats": caveats,
+        }
+        if not groups:
+            return (
+                f"No records in item `{item_id}` match where: "
+                f"{where!r}, so there is nothing to count. Check the "
+                f"filter with get_distinct_values."
+            ), structured
+
+        lines = [
+            f"## Records by {' and '.join(f'`{f}`' for f in fields)}",
+            f"**Item:** {item_id}  |  **Where:** `{where}`",
+            (
+                f"**Groups:** {len(groups):,}  |  **Total records:** "
+                + (f"{total:,}" if total is not None else "unknown")
+            ),
+        ]
+        lines.extend(f"**NOTE:** {c['message']}" for c in caveats)
+        lines += [
+            "",
+            "| " + " | ".join(fields) + " | count |",
+            "|" + "---|" * (len(fields) + 1),
+        ]
+        for r in rows:
+            lines.append(
+                "| "
+                + " | ".join(shown(r, f) for f in fields)
+                + f" | {r['count']:,} |"
+            )
+        lines += [
+            "",
+            "_Values are shown as the layer stores them: copy one "
+            "verbatim into a WHERE clause to list those records with "
+            "query_data._",
+        ]
+        return "\n".join(lines), structured
+
     async def _get_distinct_values(
         self, args: Dict[str, Any]
     ) -> Tuple[str, Dict[str, Any]]:
@@ -9130,6 +9456,84 @@ class ArcGISHubPlugin(DataPlugin):
         },
     }
 
+    COUNT_BY_FIELD_OUTPUT_SCHEMA = {
+        "type": "object",
+        "required": ["query", "summary", "rows", "caveats"],
+        "additionalProperties": False,
+        "properties": {
+            "query": {
+                "type": "object",
+                "properties": {
+                    "item_id": {"type": "string"},
+                    "group_by": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                    },
+                    "where": {"type": "string"},
+                    "limit": {"type": "integer"},
+                },
+            },
+            "summary": {
+                "type": "object",
+                "required": ["groups", "returned", "truncated"],
+                "properties": {
+                    "groups": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": (
+                            "Distinct values (or value pairs) found."
+                        ),
+                    },
+                    "returned": {"type": "integer", "minimum": 0},
+                    "total_records": {
+                        "type": ["integer", "null"],
+                        "description": (
+                            "Records counted across ALL groups, listed "
+                            "or not. Null when the server did not "
+                            "return every group."
+                        ),
+                    },
+                    "truncated": {
+                        "type": "boolean",
+                        "description": (
+                            "True when `rows` holds fewer groups than "
+                            "exist."
+                        ),
+                    },
+                },
+            },
+            "rows": {
+                "type": "array",
+                "description": "One row per value, largest count first.",
+                "items": {
+                    "type": "object",
+                    "required": ["values", "count"],
+                    "properties": {
+                        "values": {
+                            "type": "object",
+                            "description": (
+                                "The group's value for each group_by "
+                                "field, as the layer stores it (what a "
+                                "WHERE clause must match); null for "
+                                "records with no value."
+                            ),
+                        },
+                        "labels": {
+                            "type": "object",
+                            "description": (
+                                "Readable form of a value that is a "
+                                "code or a date; present only for the "
+                                "fields where it differs."
+                            ),
+                        },
+                        "count": {"type": "integer", "minimum": 0},
+                    },
+                },
+            },
+            "caveats": _CAVEATS_SCHEMA,
+        },
+    }
+
     DISTINCT_VALUES_OUTPUT_SCHEMA = {
         "type": "object",
         "required": ["query", "summary", "values", "caveats"],
@@ -9520,6 +9924,7 @@ class ArcGISHubPlugin(DataPlugin):
         "get_item_details": "Get Item Details",
         "get_layer_schema": "Get Layer Schema",
         "get_distinct_values": "List Distinct Field Values",
+        "count_by_field": "Count Records by Field Value",
         "search_layers_by_field": "Search Layers by Field",
         "query_data": "Query Layer Data",
         "spatial_query_point": "Query by Point",
@@ -9854,8 +10259,12 @@ class ArcGISHubPlugin(DataPlugin):
         "spatial_query_polygon": QUERY_RESULT_OUTPUT_SCHEMA,
         "filter_by_polygon": QUERY_RESULT_OUTPUT_SCHEMA,
         "get_distinct_values": DISTINCT_VALUES_OUTPUT_SCHEMA,
+        "count_by_field": COUNT_BY_FIELD_OUTPUT_SCHEMA,
         "find_features_spanning_classifications": SPANNING_OUTPUT_SCHEMA,
     }
+
+    COUNT_GROUP_FIELDS_MAX = 2
+    COUNT_GROUPS_MAX = 500
 
     LAYER_INDEX_TOOLS = frozenset(
         {
@@ -9863,6 +10272,7 @@ class ArcGISHubPlugin(DataPlugin):
             "spatial_query_point",
             "spatial_query_polygon",
             "get_distinct_values",
+            "count_by_field",
         }
     )
     LAYER_INDEX_PROPERTY = {
@@ -10157,6 +10567,61 @@ class ArcGISHubPlugin(DataPlugin):
                 },
             ),
             ToolDefinition(
+                name="count_by_field",
+                description=(
+                    f"Count the records of a {city} layer for each "
+                    f"value of a field -- 'how many parcels per zoning "
+                    f"district', 'streets by owner and maintainer', "
+                    f"'permits by status'. One call returns every value "
+                    f"with its count, largest first, and the total. Use "
+                    f"this instead of one query_data count per value. "
+                    f"`group_by` takes one field or two (comma-"
+                    f"separated) for a cross-tab; `where` narrows the "
+                    f"records counted. For counts per AREA (per "
+                    f"district polygon) use aggregate_by_polygon."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "item_id": {
+                            "type": "string",
+                            "description": (
+                                "ArcGIS item ID of a queryable "
+                                "Feature/Map Service."
+                            ),
+                        },
+                        "group_by": {
+                            "type": "string",
+                            "description": (
+                                "Field to count by, or two fields "
+                                "separated by a comma. CASE-SENSITIVE "
+                                "-- use the exact names from "
+                                "`get_layer_schema`."
+                            ),
+                        },
+                        "where": {
+                            "type": "string",
+                            "description": (
+                                "Optional SQL WHERE to narrow which "
+                                "records are counted."
+                            ),
+                            "default": "1=1",
+                        },
+                        "limit": {
+                            "type": "integer",
+                            "description": (
+                                "Max groups to list (default 50, max "
+                                "500), largest first. The total and "
+                                "the number of groups cover all of "
+                                "them regardless."
+                            ),
+                            "default": 50,
+                        },
+                    },
+                    "required": ["item_id", "group_by"],
+                },
+            ),
+            ToolDefinition(
                 name="search_layers_by_field",
                 description=(
                     f"Find {city} Feature Services that contain a specific "
@@ -10293,9 +10758,12 @@ class ArcGISHubPlugin(DataPlugin):
                     f"Feature Service. Given a lon/lat (WGS84), "
                     f"returns the attributes of every polygon "
                     f"containing the point ('which park / zone / "
-                    f"flood zone is here?'). Call `get_layer_schema` "
-                    f"first to confirm geometryType is "
-                    f"esriGeometryPolygon and to see field names for "
+                    f"flood zone is here?'). With `distance` (and "
+                    f"`units`) it returns the features of ANY layer "
+                    f"type within that distance of the point instead "
+                    f"('which trails / hydrants / roads are within 500 "
+                    f"feet of here?'). Call `get_layer_schema` first "
+                    f"for the geometryType and the field names for "
                     f"the optional `where` / `out_fields`. Field "
                     f"names are CASE-SENSITIVE. Returns attributes "
                     f"only; no geometry."
@@ -10349,6 +10817,26 @@ class ArcGISHubPlugin(DataPlugin):
                             "default": 10,
                             "minimum": 1,
                             "maximum": 50,
+                        },
+                        "distance": {
+                            "type": "number",
+                            "minimum": 0,
+                            "description": (
+                                "Optional. Return the features within "
+                                "this distance of the point, on a "
+                                "layer of any geometry type (lines and "
+                                "points included). Omit for a plain "
+                                "point-in-polygon lookup."
+                            ),
+                        },
+                        "units": {
+                            "type": "string",
+                            "enum": [
+                                "meters", "kilometers", "feet", "miles",
+                                "yards",
+                            ],
+                            "default": "meters",
+                            "description": "Units of `distance`.",
                         },
                     },
                     "required": ["item_id", "lon", "lat"],
@@ -11370,13 +11858,31 @@ class ArcGISHubPlugin(DataPlugin):
                         limit=limit,
                         info=overflow,
                         layer_index=layer_index,
+                        distance=arguments.get("distance"),
+                        units=arguments.get("units", "meters"),
                     ),
                     self._safe_layer_meta(item_id, layer_index),
                 )
+                near, _ = self._buffer_args(
+                    arguments.get("distance"),
+                    arguments.get("units", "meters"),
+                )
+                near_units = (
+                    self._normalize_linear_unit(
+                        arguments.get("units", "meters")
+                    )
+                    if near is not None
+                    else ""
+                )
                 if not records:
                     text = (
-                        f"No features in item `{item_id}` contain point "
-                        f"(lon={arguments['lon']}, lat={arguments['lat']})."
+                        f"No features in item `{item_id}` "
+                        + (
+                            f"are within {near:g} {near_units} of point "
+                            if near is not None
+                            else "contain point "
+                        )
+                        + f"(lon={arguments['lon']}, lat={arguments['lat']})."
                     )
                     # This branch skips _format_query_results, so the
                     # structured half has to be built here. The tool
@@ -11416,6 +11922,22 @@ class ArcGISHubPlugin(DataPlugin):
                         }
                     )
                     self._mark_whole_page(structured, overflow)
+                if near is not None:
+                    text = self._add_caveat(
+                        text,
+                        structured,
+                        {
+                            "code": "within_distance",
+                            "message": (
+                                f"These are the features within {near:g} "
+                                f"{near_units} of the point, not only "
+                                f"those that contain it. They are not "
+                                f"ordered by distance and the distance "
+                                f"to each is not returned: narrow the "
+                                f"distance to find the nearest."
+                            ),
+                        },
+                    )
                 text = self._add_caveats(
                     text,
                     structured,
@@ -11424,6 +11946,18 @@ class ArcGISHubPlugin(DataPlugin):
                     ),
                 )
                 text = self._apply_result_banner(item_id, text, structured)
+
+            elif tool_name == "count_by_field":
+                text, structured = await self._count_by_field(arguments)
+                text = self._add_caveats(
+                    text,
+                    structured,
+                    await self._layer_notes(
+                        str(arguments.get("item_id") or "").strip(),
+                        self._layer_index_arg(arguments),
+                        empty=not structured["rows"],
+                    ),
+                )
 
             elif tool_name == "spatial_query_polygon":
                 item_id = arguments.get("item_id", "").strip()

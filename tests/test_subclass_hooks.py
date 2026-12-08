@@ -103,13 +103,13 @@ def _example():
 class TestExtraTools:
     def test_base_lists_only_the_shared_tools(self):
         names = [t.name for t in _example().get_tools()]
-        assert len(names) == 14
+        assert len(names) == 15
         assert "find_parcel" not in names
         assert "footprint_for_parcel" not in names
 
     def test_extra_tool_is_listed_and_decorated_like_the_rest(self):
         tools = {t.name: t for t in _regional().get_tools()}
-        assert len(tools) == 15
+        assert len(tools) == 16
         hello = tools["say_hello"]
         assert hello.title == "Say Hello"
         assert hello.output_schema == {"type": "object"}

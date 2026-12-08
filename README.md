@@ -112,6 +112,25 @@ not format-clean.
 
 ## Releases
 
+**1.6.0** — one new tool and two additions, from the same review of
+production use:
+
+- **`count_by_field`** (15 shared tools now): the records of a layer
+  per value of one field, or two for a cross-tab, in one request, with
+  the total. A client counting streets by owner and maintainer had made
+  14 calls, one count per value. Values stay as stored (what a WHERE
+  clause must match) with a label beside a code or a date; NULLs are a
+  group; `layer_index` and `where` apply. A deployment that asserts its
+  tool count must add one.
+- **`spatial_query_point` takes `distance` and `units`**: the features
+  of a layer of any geometry type within that distance of the point
+  ("which trails are within 500 feet of here"). Without a distance a
+  line or point layer is still refused, now with that advice.
+- **`TOPIC_SYNONYMS`**: when a `find_gis_content` topic finds nothing
+  under its own name and has a known synonym, the synonym is searched
+  and a `topic_synonym` caveat says so. Ships with landmark(s) ->
+  historic; a deployment overrides the table to add its own.
+
 **1.5.6** — the tools that work on two layers take a layer index for
 each item: `source_layer_index` / `aggregation_layer_index`
 (`aggregate_by_polygon`), `target_layer_index` / `overlay_layer_index`
