@@ -4024,8 +4024,11 @@ class ArcGISHubPlugin(DataPlugin):
         text += (
             "_Use `get_layer_schema` with an item_id to see the "
             "complete field list. For a match marked '(layer N)', pass "
-            "`layer_index=N` to get_layer_schema, query_data and the "
-            "other data tools: without it they read layer 0._"
+            "`layer_index=N` to get_layer_schema, query_data, "
+            "get_distinct_values, spatial_query_point or "
+            "spatial_query_polygon: without it they read layer 0. The "
+            "polygon-analysis tools (aggregate, coverage, filter, "
+            "spanning) do not take layer_index and read layer 0 only._"
         )
         return text + partial_note, _structured(matches, failed, caveats)
 
@@ -10707,6 +10710,27 @@ class ArcGISHubPlugin(DataPlugin):
                         f"(got {type(value).__name__})"
                     )
             cleaned[name] = value
+        # A tool that does not declare layer_index used to drop it and
+        # read layer 0, answering about the wrong layer without a word.
+        if (
+            "layer_index" in cleaned
+            and tool_name in self._arg_types
+            and "layer_index" not in declared
+        ):
+            takes = sorted(
+                name
+                for name, props in self._arg_types.items()
+                if "layer_index" in props
+            )
+            raise ToolInputError(
+                f"{tool_name} does not take layer_index: it reads the "
+                f"layer each item id itself points at, which is layer 0 "
+                f"for a service that holds several. layer_index works "
+                f"on: {', '.join(takes)}. To use another layer here, "
+                f"look for a portal item that publishes that layer on "
+                f"its own (find_gis_content), or answer the question "
+                f"with spatial_query_polygon, which takes layer_index."
+            )
         return cleaned
 
     async def _execute_tool(

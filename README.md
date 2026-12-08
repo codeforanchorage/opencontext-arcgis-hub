@@ -112,6 +112,11 @@ not format-clean.
 
 ## Releases
 
+**1.5.4** — a tool that does not declare `layer_index` refuses it,
+naming the tools that take it. The polygon-analysis tools used to drop
+the argument and read layer 0, while a hint said it worked on "the other
+data tools"; the hint now names the five that do.
+
 **1.5.3** — three findings from a review of 1.5.0:
 
 - The 8 m boundary rule deleted any piece of an area narrower than

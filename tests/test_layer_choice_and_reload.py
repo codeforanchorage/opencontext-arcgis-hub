@@ -236,6 +236,48 @@ class TestLayerIndex:
 # ── a failed count must not hide a cut page ───────────────────────────
 
 
+class TestLayerIndexIsNotSilentlyDropped:
+    """Six tools ignored a layer_index they were given and read layer
+    0, while the hints said it worked on "the other data tools"."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "tool",
+        [
+            "aggregate_by_polygon",
+            "coverage_by_polygon",
+            "filter_by_polygon",
+            "find_features_spanning_classifications",
+        ],
+    )
+    async def test_a_tool_without_it_refuses(self, plugin, tool):
+        plugin._send = Upstream()
+        result = await plugin.execute_tool(tool, {"layer_index": 2})
+        assert not result.success
+        assert "does not take layer_index" in result.error_message
+        for name in ExamplePlugin.LAYER_INDEX_TOOLS | {"get_layer_schema"}:
+            assert name in result.error_message
+        assert not plugin._send.calls
+
+    @pytest.mark.asyncio
+    async def test_a_null_layer_index_is_not_an_argument(self, plugin):
+        plugin._send = Upstream()
+        result = await plugin.execute_tool(
+            "filter_by_polygon", {"layer_index": None}
+        )
+        assert "does not take layer_index" not in (
+            result.error_message or ""
+        )
+
+    @pytest.mark.asyncio
+    async def test_tools_that_take_it_still_do(self, plugin):
+        plugin._send = Upstream()
+        result = await plugin.execute_tool(
+            "query_data", {"item_id": ITEM, "layer_index": 1}
+        )
+        assert result.success, result.error_message
+
+
 class TestFailedCount:
     @pytest.mark.asyncio
     async def test_full_page_without_a_count_is_flagged(self, plugin):
