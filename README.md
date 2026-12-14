@@ -112,6 +112,21 @@ not format-clean.
 
 ## Releases
 
+**1.9.0** -- a faster `coverage_by_polygon`, and one placement fix:
+
+- **Overlay queries overlap.** `coverage_by_polygon` sent one query per
+  batch of 50 targets, each after the last, so 800 targets were sixteen
+  round trips in a row. Up to `COVERAGE_BATCH_CONCURRENCY` (4) now run
+  at once; results are read in batch order, so the answer is the same.
+  On Anchorage's parcels and buildings an 800-target call went from
+  about 2.5 s to 1.0 s. A failed query cancels the rest.
+- **A shape in several parts is placed by its largest part** when its
+  centroid falls in none of them. Parts lying north and south of each
+  other used to fall through to the first corner of the first part, a
+  point on the boundary that could belong to the neighbouring polygon;
+  parts side by side went to the widest, not the largest. This is the
+  point `aggregate_by_polygon` and `coverage_by_polygon` assign by.
+
 **1.8.0** -- accuracy, from a review of the analytics:
 
 - **Datetimes at 00:00:00 UTC keep their time** when the column holds

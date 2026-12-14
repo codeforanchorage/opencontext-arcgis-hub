@@ -5378,6 +5378,11 @@ class ArcGISHubPlugin(DataPlugin):
     COVERAGE_TARGET_LIMIT = 800
     COVERAGE_TARGET_BATCH = 50          # target polygons per overlay query
     COVERAGE_OVERLAY_LIMIT = 5000       # overlay features fetched per batch
+    # Overlay queries in flight at once. They used to run one after
+    # another, which made an 800-target call sixteen round trips long
+    # (4-8 s). A handful at a time is far below what tripped the per-IP
+    # throttle (hundreds of queries at once).
+    COVERAGE_BATCH_CONCURRENCY = 4
     # How many rows of the per-target breakdown to render (sorted by
     # coverage). The headline count is always exact; the table is a sample.
     COVERAGE_TABLE_ROWS = 50
@@ -5962,6 +5967,23 @@ class ArcGISHubPlugin(DataPlugin):
             return None
         if cls._geometry_contains_point(geometry, centroid):
             return centroid
+
+        # Several separate parts with the centroid in none of them: use
+        # the LARGEST part, where most of the feature lies. A sweep at
+        # the overall centroid's latitude finds nothing when the parts
+        # lie north and south of it, and the last resort below is a
+        # boundary corner -- which put a split parcel in whichever
+        # district that corner touched. When the sweep did hit, it could
+        # still choose a sliver over the main part.
+        if gtype == "MultiPolygon":
+            parts = [p for p in (geometry.get("coordinates") or []) if p]
+            if len(parts) > 1:
+                largest = max(parts, key=cls._polygon_area)
+                pt = cls._geometry_representative_point(
+                    {"type": "Polygon", "coordinates": largest}
+                )
+                if pt is not None:
+                    return pt
 
         # Horizontal sweep at y = centroid.y to find an interior segment.
         y = centroid[1]
@@ -7738,36 +7760,60 @@ class ArcGISHubPlugin(DataPlugin):
         overlay_out_fields = overlay_area_field
         if overlay_oid_field and overlay_oid_field != overlay_area_field:
             overlay_out_fields = f"{overlay_area_field},{overlay_oid_field}"
-        for batch, multi_coords in self._coverage_batches(parcels):
-            esri = self._geojson_to_esri_polygon(
-                {"type": "MultiPolygon", "coordinates": multi_coords}
-            )
-            # True union, not ring concatenation: adjacent parcels'
-            # concatenated rings flip shared area into even-odd holes
-            # and silently drop overlay features (see
-            # _union_esri_rings).
-            if len(batch) > 1:
-                unioned = self._union_esri_rings(
-                    esri.get("rings") or []
+        sem = asyncio.Semaphore(self.COVERAGE_BATCH_CONCURRENCY)
+
+        async def fetch_batch(
+            batch: List[Dict[str, Any]], multi_coords: List[Any]
+        ) -> List[Dict[str, Any]]:
+            async with sem:
+                esri = self._geojson_to_esri_polygon(
+                    {"type": "MultiPolygon", "coordinates": multi_coords}
                 )
-                if unioned is not None:
-                    esri = {
-                        "rings": unioned,
-                        "spatialReference": {"wkid": 4326},
-                    }
-            feats = await self._paged_geojson_fetch(
-                overlay_url,
-                where=overlay_where,
-                out_fields=overlay_out_fields,
-                limit=self.COVERAGE_OVERLAY_LIMIT,
-                method="post",
-                extra_params={
-                    "geometry": json.dumps(esri, separators=(",", ":")),
-                    "geometryType": "esriGeometryPolygon",
-                    "inSR": "4326",
-                    "spatialRel": "esriSpatialRelIntersects",
-                },
-            )
+                # True union, not ring concatenation: adjacent parcels'
+                # concatenated rings flip shared area into even-odd
+                # holes and silently drop overlay features (see
+                # _union_esri_rings).
+                if len(batch) > 1:
+                    unioned = self._union_esri_rings(
+                        esri.get("rings") or []
+                    )
+                    if unioned is not None:
+                        esri = {
+                            "rings": unioned,
+                            "spatialReference": {"wkid": 4326},
+                        }
+                return await self._paged_geojson_fetch(
+                    overlay_url,
+                    where=overlay_where,
+                    out_fields=overlay_out_fields,
+                    limit=self.COVERAGE_OVERLAY_LIMIT,
+                    method="post",
+                    extra_params={
+                        "geometry": json.dumps(
+                            esri, separators=(",", ":")
+                        ),
+                        "geometryType": "esriGeometryPolygon",
+                        "inSR": "4326",
+                        "spatialRel": "esriSpatialRelIntersects",
+                    },
+                )
+
+        # A few queries at a time, results read in batch order so the
+        # de-duplication below does not depend on which answered first.
+        # If one fails the rest are cancelled: nothing is reported from
+        # a partial set.
+        tasks = [
+            asyncio.ensure_future(fetch_batch(batch, multi_coords))
+            for batch, multi_coords in self._coverage_batches(parcels)
+        ]
+        try:
+            batch_feats = await asyncio.gather(*tasks)
+        except BaseException:
+            for t in tasks:
+                t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+        for feats in batch_feats:
             if len(feats) >= self.COVERAGE_OVERLAY_LIMIT:
                 overlay_truncated = True
             for i, f in enumerate(feats):
