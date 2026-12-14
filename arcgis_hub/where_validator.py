@@ -82,7 +82,11 @@ class WhereValidator:
     )
     _TRUNCATE_CALL_RE = re.compile(r"\bTRUNCATE\s*\(", re.IGNORECASE)
 
-    MAX_LENGTH = 2000
+    # A filter naming sixty streets or forty ids is ordinary, and at
+    # 2000 characters a client had to rewrite one as an IN list. The
+    # clause still passes every check below; a long one travels in a
+    # POST body (see ArcGISHubPlugin._send), not in the URL.
+    MAX_LENGTH = 6000
 
     @staticmethod
     def _mask_string_literals(where: str) -> str:

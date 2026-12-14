@@ -24,7 +24,7 @@ import time
 from collections import Counter, OrderedDict, defaultdict
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple
-from urllib.parse import unquote, urlparse
+from urllib.parse import unquote, urlencode, urlparse
 
 import httpx
 import pyclipper
@@ -369,8 +369,13 @@ class ArcGISHubPlugin(DataPlugin):
         item_types: List[str],
         limit: int,
         sort_field: str = "relevance",
+        raw_clause: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """Search the organization's spatial layers.
+
+        ``raw_clause`` is a search clause this server built itself
+        (``title:(a OR b)``), ANDed on as written; ``query`` is the
+        caller's text and is always neutralised first.
 
         We scope the upstream query with ``orgid:<org_id>`` (ORed with
         each configured partner org, when there are any); the
@@ -397,6 +402,8 @@ class ArcGISHubPlugin(DataPlugin):
         ]
         if query and self._user_query_clause(query):
             clauses.append(self._user_query_clause(query))
+        if raw_clause:
+            clauses.append(raw_clause)
         if sort_field == "relevance":
             results = await self._run_search(" AND ".join(clauses), limit)
         else:
@@ -518,6 +525,37 @@ class ArcGISHubPlugin(DataPlugin):
         (known traps in that layer's data). None for no banner."""
         return None
 
+    def _query_result_banner_brief(self, item_id: str) -> Optional[str]:
+        """A one-line stand-in for the banner, used on a result of at
+        most BANNER_BRIEF_MAX_ROWS matching records (looking one parcel
+        up is not counting anything). None: always the full banner."""
+        return None
+
+    BANNER_BRIEF_MAX_ROWS = 5
+
+    @classmethod
+    def _is_small_result(cls, structured: Any) -> bool:
+        """True when the result is known to hold every matching record
+        and there are at most BANNER_BRIEF_MAX_ROWS of them. A page cut
+        at its limit (query_data with limit=1 to read the total) is
+        not small, however few rows it carries."""
+        if not isinstance(structured, dict):
+            return False
+        summary = structured.get("summary")
+        if not isinstance(summary, dict):
+            return False
+        if summary.get("truncated") or summary.get("limit_reached"):
+            return False
+        returned = summary.get("returned")
+        total = summary.get("total_count")
+        if not isinstance(returned, int) or isinstance(returned, bool):
+            return False
+        if total is None:
+            total = returned
+        if not isinstance(total, int) or isinstance(total, bool):
+            return False
+        return max(total, returned) <= cls.BANNER_BRIEF_MAX_ROWS
+
     def _apply_result_banner(
         self, item_id: str, text: str, structured: Any
     ) -> str:
@@ -530,6 +568,8 @@ class ArcGISHubPlugin(DataPlugin):
         banner = self._query_result_banner(item_id)
         if not banner:
             return text
+        if self._is_small_result(structured):
+            banner = self._query_result_banner_brief(item_id) or banner
         if isinstance(structured, dict) and isinstance(
             structured.get("caveats"), list
         ):
@@ -2060,6 +2100,7 @@ class ArcGISHubPlugin(DataPlugin):
             )
 
         query_url = f"{service_url}/query"
+        requested = min(limit, 50)
         params = {
             "where": where_clause,
             "outFields": out_fields,
@@ -2067,15 +2108,24 @@ class ArcGISHubPlugin(DataPlugin):
             "geometryType": "esriGeometryPoint",
             "inSR": "4326",
             "spatialRel": "esriSpatialRelIntersects",
-            "resultRecordCount": min(limit, 50),
+            "resultRecordCount": requested,
             "returnGeometry": "false",
             "f": "json",
         }
         # Server-side buffer: ArcGIS widens the point by `distance`
-        # before testing Intersects.
+        # before testing Intersects. The features come back in no
+        # useful order, so read their shapes too (up to
+        # NEAR_FETCH_LIMIT of them), measure each from the point and
+        # return the nearest first. Callers used to narrow the distance
+        # call after call to find out which feature was closest.
         if buffer_distance is not None:
+            requested = max(requested, self.NEAR_FETCH_LIMIT)
             params["distance"] = str(buffer_distance)
             params["units"] = esri_units
+            params["resultRecordCount"] = requested
+            params["returnGeometry"] = "true"
+            params["outSR"] = "4326"
+            params["maxAllowableOffset"] = str(self.NEAR_SIMPLIFY_DEG)
 
         try:
             resp = await self._send("get", query_url, params=params)
@@ -2119,10 +2169,142 @@ class ArcGISHubPlugin(DataPlugin):
             params,
             data,
             returned=len(features),
-            requested=min(limit, 50),
+            requested=requested,
             info=info,
         )
-        return [f.get("attributes", {}) for f in features]
+        if buffer_distance is None:
+            return [f.get("attributes", {}) for f in features]
+
+        canonical = self._normalize_linear_unit(units)
+        per_unit = self._LINEAR_UNIT_TO_METERS[canonical]
+        key = f"distance_{canonical}"
+        measured = []
+        for order, f in enumerate(features):
+            metres = self._point_to_esri_geometry_m(
+                lon_f, lat_f, f.get("geometry")
+            )
+            measured.append(
+                (metres is None, metres or 0.0, order, f, metres)
+            )
+        measured.sort(key=lambda m: m[:3])
+        if info is not None:
+            # More within the distance than were read: the nearest may
+            # be one that was not read.
+            if info.get("total_count") or info.get("limit_reached"):
+                info["nearest_not_guaranteed"] = True
+            elif len(measured) > limit:
+                info["total_count"] = len(measured)
+            info["distance_field"] = key
+        out: List[Dict[str, Any]] = []
+        for _, _, _, f, metres in measured[:limit]:
+            row = dict(f.get("attributes") or {})
+            row[key] = (
+                None
+                if metres is None
+                else self._round_distance(metres / per_unit)
+            )
+            out.append(row)
+        return out
+
+    # With a distance, spatial_query_point reads up to this many
+    # features so the nearest can be picked from all of them.
+    NEAR_FETCH_LIMIT = 200
+    # Shapes read for that are simplified to about a metre.
+    NEAR_SIMPLIFY_DEG = 0.00001
+
+    @staticmethod
+    def _round_distance(value: float) -> float:
+        """Whole units above 100, one decimal below: the shapes are
+        simplified to about a metre, so more digits would be noise."""
+        return float(round(value)) if value >= 100 else round(value, 1)
+
+    @staticmethod
+    def _point_to_esri_geometry_m(
+        lon: float, lat: float, geometry: Any
+    ) -> Optional[float]:
+        """Metres from a lon/lat point to an Esri JSON geometry in
+        lon/lat (point, multipoint, polyline or polygon); 0 inside a
+        polygon; None when the geometry is missing or unreadable.
+
+        Plane geometry on a local tangent grid at the point: over the
+        few miles a buffer query spans the error is well under 0.1%.
+        """
+        if not isinstance(geometry, dict):
+            return None
+        phi = math.radians(lat)
+        m_lat = (
+            111132.92 - 559.82 * math.cos(2 * phi) + 1.175 * math.cos(4 * phi)
+        )
+        m_lon = 111412.84 * math.cos(phi) - 93.5 * math.cos(3 * phi)
+
+        def xy(pos: Any) -> Optional[Tuple[float, float]]:
+            try:
+                return (
+                    (float(pos[0]) - lon) * m_lon,
+                    (float(pos[1]) - lat) * m_lat,
+                )
+            except (TypeError, ValueError, IndexError):
+                return None
+
+        def to_segment(a: Tuple[float, float], b: Tuple[float, float]) -> float:
+            dx, dy = b[0] - a[0], b[1] - a[1]
+            length2 = dx * dx + dy * dy
+            if length2 == 0:
+                return math.hypot(a[0], a[1])
+            t = max(0.0, min(1.0, -(a[0] * dx + a[1] * dy) / length2))
+            return math.hypot(a[0] + t * dx, a[1] + t * dy)
+
+        def to_path(path: Any) -> Optional[float]:
+            pts = [p for p in (xy(pos) for pos in path or []) if p]
+            if not pts:
+                return None
+            if len(pts) == 1:
+                return math.hypot(pts[0][0], pts[0][1])
+            return min(to_segment(a, b) for a, b in zip(pts, pts[1:]))
+
+        try:
+            if "x" in geometry and "y" in geometry:
+                here = xy((geometry["x"], geometry["y"]))
+                return None if here is None else math.hypot(*here)
+            if geometry.get("points"):
+                found = [
+                    math.hypot(*p)
+                    for p in (xy(pos) for pos in geometry["points"])
+                    if p
+                ]
+                return min(found) if found else None
+            if geometry.get("paths"):
+                found = [
+                    d
+                    for d in (to_path(p) for p in geometry["paths"])
+                    if d is not None
+                ]
+                return min(found) if found else None
+            if geometry.get("rings"):
+                inside = False
+                best: Optional[float] = None
+                for ring in geometry["rings"]:
+                    pts = [p for p in (xy(pos) for pos in ring or []) if p]
+                    if len(pts) < 2:
+                        continue
+                    for a, b in zip(pts, pts[1:]):
+                        # Even-odd: does a ray from the origin along +x
+                        # cross this edge?
+                        if (a[1] > 0) != (b[1] > 0):
+                            x_at = a[0] + (0 - a[1]) * (b[0] - a[0]) / (
+                                b[1] - a[1]
+                            )
+                            if x_at > 0:
+                                inside = not inside
+                        d = to_segment(a, b)
+                        if best is None or d < best:
+                            best = d
+                if inside:
+                    return 0.0
+                return best
+        except (TypeError, ValueError):
+            return None
+        return None
 
     # {tool name: {argument name: declared JSON type}}, built on first
     # use by _clean_arguments.
@@ -2322,7 +2504,28 @@ class ArcGISHubPlugin(DataPlugin):
                 f"{sorted(self._SPATIAL_REL_MAP)} (got {spatial_rel!r})"
             )
 
-        if filter_geometry:
+        filter_geometry_type = "esriGeometryPolygon"
+        if filter_geometry and self._geojson_kind(filter_geometry) in (
+            "line",
+            "point",
+        ):
+            # A line or points: "what is within 60 feet of this street
+            # segment". Only with a distance -- a line never exactly
+            # meets a point, and rarely another line where expected.
+            esri_filter, filter_geometry_type = (
+                self._geojson_to_esri_line_or_points(filter_geometry)
+            )
+            if buffer_distance is None:
+                raise ToolInputError(
+                    "filter_geometry is a "
+                    f"{self._geojson_inner_type(filter_geometry)}: pass "
+                    "distance (with units, e.g. distance=50, "
+                    "units='feet') to find what is within that distance "
+                    "of it. Without a distance only a Polygon or "
+                    "MultiPolygon can be the filter."
+                )
+            edge_tolerance = False
+        elif filter_geometry:
             esri_filter = self._geojson_to_esri_polygon(filter_geometry)
             self._check_lonlat_rings(esri_filter["rings"])
             # A MultiPolygon's parts may overlap or abut (two buffers,
@@ -2395,7 +2598,7 @@ class ArcGISHubPlugin(DataPlugin):
             "where": where_clause,
             "outFields": out_fields,
             "geometry": json.dumps(esri_filter, separators=(",", ":")),
-            "geometryType": "esriGeometryPolygon",
+            "geometryType": filter_geometry_type,
             "inSR": "4326",
             "spatialRel": spatial_rel_esri,
             "resultRecordCount": str(effective_limit),
@@ -2515,7 +2718,7 @@ class ArcGISHubPlugin(DataPlugin):
     UNION_DEG_SCALE = 1e7
 
     @staticmethod
-    def _check_lonlat_rings(rings: Any) -> None:
+    def _check_lonlat_rings(rings: Any, min_positions: int = 4) -> None:
         """Refuse a caller's polygon that is not WGS84 lon/lat.
 
         The filter is sent to ArcGIS as EPSG:4326. Coordinates in
@@ -2524,7 +2727,12 @@ class ArcGISHubPlugin(DataPlugin):
         "no features" for a polygon that was simply misread.
         """
         for ring in rings:
-            if not isinstance(ring, list) or len(ring) < 4:
+            if not isinstance(ring, list) or len(ring) < min_positions:
+                if min_positions < 4:
+                    raise ToolInputError(
+                        "filter_geometry: coordinates must be lists of "
+                        "[longitude, latitude] positions"
+                    )
                 raise ToolInputError(
                     "filter_geometry: every polygon ring needs at least "
                     "4 positions (the first repeated as the last)"
@@ -2554,6 +2762,93 @@ class ArcGISHubPlugin(DataPlugin):
                         "projected (Web Mercator or State Plane) or has "
                         "latitude first. Reproject it, then retry."
                     )
+
+    @staticmethod
+    def _geojson_inner_type(geojson: Any) -> str:
+        """The geometry type of a GeoJSON geometry or Feature ('' when
+        it is not an object)."""
+        if not isinstance(geojson, dict):
+            return ""
+        if geojson.get("type") == "Feature":
+            inner = geojson.get("geometry")
+            return str((inner or {}).get("type") or "") if isinstance(
+                inner, dict
+            ) else ""
+        return str(geojson.get("type") or "")
+
+    @classmethod
+    def _geojson_kind(cls, geojson: Any) -> str:
+        """'line', 'point' or '' (anything else, polygons included)."""
+        gj_type = cls._geojson_inner_type(geojson)
+        if gj_type in ("LineString", "MultiLineString"):
+            return "line"
+        if gj_type in ("Point", "MultiPoint"):
+            return "point"
+        return ""
+
+    @classmethod
+    def _geojson_to_esri_line_or_points(
+        cls, geojson: Dict[str, Any]
+    ) -> Tuple[Dict[str, Any], str]:
+        """A GeoJSON (Multi)LineString or (Multi)Point, or a Feature
+        wrapping one, as (Esri geometry JSON, Esri geometryType)."""
+        geom = geojson
+        if geom.get("type") == "Feature":
+            geom = geom.get("geometry") or {}
+        gj_type = geom.get("type")
+        coords = geom.get("coordinates")
+        if gj_type == "Point":
+            parts = [[coords]]
+        elif gj_type in ("MultiPoint", "LineString"):
+            parts = [list(coords) if isinstance(coords, list) else None]
+        elif isinstance(coords, list) and all(
+            isinstance(part, list) for part in coords
+        ):
+            parts = [list(part) for part in coords]
+        else:
+            parts = [None]
+        if not all(isinstance(part, list) for part in parts):
+            raise ToolInputError(
+                f"filter_geometry: the coordinates of a {gj_type} must "
+                "be a list of [longitude, latitude] positions"
+            )
+        parts = [part for part in parts if part]
+        if not parts:
+            raise ToolInputError("filter_geometry has no coordinates")
+        cls._check_lonlat_rings(parts, min_positions=1)
+        coord_count = sum(len(part) for part in parts)
+        if coord_count > cls.MAX_FILTER_COORDS or len(parts) > cls.MAX_FILTER_RINGS:
+            raise ToolInputError(
+                f"filter_geometry has {coord_count} coordinates in "
+                f"{len(parts)} part(s); max is {cls.MAX_FILTER_COORDS} "
+                f"coordinates and {cls.MAX_FILTER_RINGS} parts."
+            )
+        positions = [[pt[0], pt[1]] for part in parts for pt in part]
+        sr = {"wkid": 4326}
+        if gj_type in ("LineString", "MultiLineString"):
+            if any(len(part) < 2 for part in parts):
+                raise ToolInputError(
+                    "filter_geometry: a line needs at least two positions"
+                )
+            return (
+                {
+                    "paths": [
+                        [[pt[0], pt[1]] for pt in part] for part in parts
+                    ],
+                    "spatialReference": sr,
+                },
+                "esriGeometryPolyline",
+            )
+        if len(positions) == 1:
+            return (
+                {"x": positions[0][0], "y": positions[0][1],
+                 "spatialReference": sr},
+                "esriGeometryPoint",
+            )
+        return (
+            {"points": positions, "spatialReference": sr},
+            "esriGeometryMultipoint",
+        )
 
     @staticmethod
     def _geojson_to_esri_polygon(geojson: Any) -> Dict[str, Any]:
@@ -3065,12 +3360,28 @@ class ArcGISHubPlugin(DataPlugin):
 
     @classmethod
     def _topic_alternatives(cls, topic: str) -> List[str]:
-        """The topic with a word swapped for each of its synonyms."""
+        """The synonyms of the whole topic ("right of way"), then the
+        topic with a word swapped for each of its synonyms."""
         words = topic.split()
         out: List[str] = []
+        phrase = " ".join(re.findall(r"[a-z0-9]+", topic.lower()))
+        for other in cls.TOPIC_SYNONYMS.get(phrase, ()):
+            if other.lower() != topic.lower() and other not in out:
+                out.append(other)
         for i, word in enumerate(words):
             for other in cls.TOPIC_SYNONYMS.get(word.lower().strip(".,;"), ()):
-                swapped = words[:i] + [other] + words[i + 1 :]
+                # "street centerlines" with centerlines -> streets is
+                # "streets", not "street streets".
+                stem = other.lower().rstrip("s")
+                swapped = (
+                    [w for w in words[:i] if w.lower().rstrip("s") != stem]
+                    + [other]
+                    + [
+                        w
+                        for w in words[i + 1 :]
+                        if w.lower().rstrip("s") != stem
+                    ]
+                )
                 alt = " ".join(
                     dict.fromkeys(w for w in swapped if w)
                 )
@@ -3102,7 +3413,12 @@ class ArcGISHubPlugin(DataPlugin):
             return any(found)
 
         if await hits(topic):
-            return await self._find_gis_content_for(args)
+            # The topic finds something under its own name -- often one
+            # loosely related item ("right of way" found a land-use
+            # plan). The layers under the related term are listed too.
+            return await self._find_gis_content_for(
+                args, also_topics=alternatives
+            )
         for alt in alternatives:
             if await hits(alt):
                 text, structured = await self._find_gis_content_for(
@@ -3124,8 +3440,110 @@ class ArcGISHubPlugin(DataPlugin):
                 return text, structured
         return await self._find_gis_content_for(args)
 
+    # At or below this many queryable layers for a topic of several
+    # words, layers whose TITLE has any one of the words are listed
+    # too. The portal wants every word somewhere in an item: "street
+    # owners" found one crash-network layer and none of the eight
+    # street layers, "street centerlines" only a planning boundary.
+    FEW_QUERYABLE_LAYERS = 1
+    # How many such extra layers one answer lists.
+    EXTRA_LAYERS_MAX = 5
+
+    async def _extra_layers(
+        self,
+        topic: str,
+        limit: int,
+        layer_results: List[Dict[str, Any]],
+        also_topics: Tuple[str, ...],
+    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+        """Queryable layers worth listing beside the direct matches:
+        those under a related term, and (when few layers match all the
+        words) those with one of the words in their title. Returns
+        (layers, caveats); best-effort, a failed search adds nothing."""
+        direct = sum(1 for i in layer_results if self._is_queryable_item(i))
+        words = (
+            self._relaxed_topic_words(topic)
+            if direct <= self.FEW_QUERYABLE_LAYERS
+            else []
+        )
+        searches: List[Tuple[str, Any]] = [
+            (
+                alt,
+                self._search_org_layers(alt, self.LAYER_TYPES, limit),
+            )
+            for alt in also_topics[:2]
+        ]
+        if words:
+            searches.append(
+                (
+                    "",
+                    self._search_org_layers(
+                        "",
+                        self.LAYER_TYPES,
+                        limit,
+                        raw_clause="title:(" + " OR ".join(words) + ")",
+                    ),
+                )
+            )
+        if not searches:
+            return [], []
+        found = await asyncio.gather(
+            *[s for _, s in searches], return_exceptions=True
+        )
+        seen = {i.get("id") for i in layer_results}
+        room = min(limit, self.EXTRA_LAYERS_MAX)
+        extras: List[Dict[str, Any]] = []
+        caveats: List[Dict[str, Any]] = []
+        for (alt, _), items in zip(searches, found):
+            if isinstance(items, BaseException):
+                continue
+            new = []
+            for item in items:
+                if len(extras) + len(new) >= room:
+                    break
+                if item.get("id") in seen or not self._is_queryable_item(
+                    item
+                ):
+                    continue
+                seen.add(item.get("id"))
+                new.append(item)
+            if not new:
+                continue
+            extras.extend(new)
+            titles = ", ".join(str(i.get("title")) for i in new)
+            if alt:
+                caveats.append(
+                    {
+                        "code": "related_term_layers",
+                        "count": len(new),
+                        "message": (
+                            f"Also listed, from '{alt}', a related term "
+                            f"for '{topic}': {titles}. Check that a "
+                            f"layer is what the question means before "
+                            f"using it."
+                        ),
+                    }
+                )
+            else:
+                caveats.append(
+                    {
+                        "code": "title_word_layers",
+                        "count": len(new),
+                        "message": (
+                            f"Only {direct} queryable layer(s) match "
+                            f"all the words of '{topic}'. Also listed, "
+                            f"because their title has one of "
+                            f"{', '.join(words)}: {titles}. Check each "
+                            f"title before using one."
+                        ),
+                    }
+                )
+        return extras, caveats
+
     async def _find_gis_content_for(
-        self, args: Dict[str, Any]
+        self,
+        args: Dict[str, Any],
+        also_topics: Tuple[str, ...] = (),
     ) -> Tuple[str, Dict[str, Any]]:
         topic = args.get("topic", "").strip()
         if not topic:
@@ -3144,6 +3562,12 @@ class ArcGISHubPlugin(DataPlugin):
             ),
         )
 
+        extra_caveats: List[Dict[str, Any]] = []
+        if gallery_results or layer_results:
+            extras, extra_caveats = await self._extra_layers(
+                topic, limit, layer_results, tuple(also_topics)
+            )
+            layer_results = list(layer_results) + extras
         gallery_results = self._without_repeats(
             gallery_results, layer_results
         )
@@ -3229,6 +3653,8 @@ class ArcGISHubPlugin(DataPlugin):
                 f"a word with the topic."
             )
             text += f"> **PARTIAL MATCH:** {relaxed_note}\n\n"
+        for caveat in extra_caveats:
+            text += f"> **ALSO LISTED:** {caveat['message']}\n\n"
         if layer_results:
             text += self._format_layer_section(layer_results, topic)
         if gallery_results:
@@ -3268,6 +3694,7 @@ class ArcGISHubPlugin(DataPlugin):
                     "message": relaxed_note,
                 },
             )
+        structured["caveats"][0:0] = extra_caveats
         return text, structured
 
     @staticmethod
@@ -6042,6 +6469,9 @@ class ArcGISHubPlugin(DataPlugin):
                 "a smaller limit)."
             ) from e
 
+    # Longest encoded query string still sent as a GET to /query.
+    MAX_GET_QUERY_CHARS = 1500
+
     async def _send(
         self,
         method: str,
@@ -6056,7 +6486,19 @@ class ArcGISHubPlugin(DataPlugin):
         Retries connection errors and HTTP 5xx while _may_retry allows;
         never retries a timeout or a 4xx. Returns the final response
         unchecked, so each caller keeps its own status/JSON handling.
+
+        A GET to a layer's /query whose parameters would make a long
+        URL is sent as a POST form instead: ArcGIS reads both the same
+        way, and a long WHERE clause in a URL is refused (HTTP 414) or
+        cut by proxies on the way.
         """
+        if (
+            method == "get"
+            and params
+            and url.rstrip("/").endswith("/query")
+            and len(urlencode(params)) > self.MAX_GET_QUERY_CHARS
+        ):
+            method, data, params = "post", params, None
         attempt = 0
         while True:
             attempt += 1
@@ -10816,7 +11258,10 @@ class ArcGISHubPlugin(DataPlugin):
                     f"`units`) it returns the features of ANY layer "
                     f"type within that distance of the point instead "
                     f"('which trails / hydrants / roads are within 500 "
-                    f"feet of here?'). Call `get_layer_schema` first "
+                    f"feet of here?'), NEAREST FIRST, each with its "
+                    f"distance from the point -- so 'the nearest X' is "
+                    f"one call with a generous distance and limit=1. "
+                    f"Call `get_layer_schema` first "
                     f"for the geometryType and the field names for "
                     f"the optional `where` / `out_fields`. Field "
                     f"names are CASE-SENSITIVE. Returns attributes "
@@ -10960,7 +11405,13 @@ class ArcGISHubPlugin(DataPlugin):
                                 "or Feature wrapping one. Use this "
                                 "instead of filter_item_id when you "
                                 "already have the polygon in hand. "
-                                "Coordinates must be WGS84 (EPSG:4326)."
+                                "With `distance` it may also be a "
+                                "LineString, MultiLineString, Point or "
+                                "MultiPoint -- 'what is within 50 feet "
+                                "of this line': do not draw a thin "
+                                "rectangle around a line or a box "
+                                "around a point. Coordinates must be "
+                                "WGS84 (EPSG:4326), longitude first."
                             ),
                         },
                         "spatial_rel": {
@@ -11582,9 +12033,113 @@ class ArcGISHubPlugin(DataPlugin):
                 return ToolResult(
                     content=[], success=False, error_message=str(e)
                 )
-            return await self._execute_tool(tool_name, arguments)
+            try:
+                arguments, by_title = await self._resolve_item_titles(
+                    arguments
+                )
+            except ToolInputError as e:
+                logger.warning(
+                    f"Invalid arguments for tool {tool_name}: {e}",
+                    extra={
+                        "tool_name": tool_name,
+                        "error_type": type(e).__name__,
+                    },
+                )
+                return ToolResult(
+                    content=[], success=False, error_message=str(e)
+                )
+            result = await self._execute_tool(tool_name, arguments)
+            if by_title and result.success and result.content:
+                first = result.content[0]
+                for caveat in reversed(by_title):
+                    first["text"] = self._add_caveat(
+                        str(first.get("text") or ""),
+                        result.structured_content,
+                        caveat,
+                    )
+            return result
         finally:
             _call_deadline.reset(token)
+
+    # What a layer's title can look like when one is passed where an
+    # item id belongs ("PropertyInformation_Hosted"). Anything else --
+    # a URL, a short hex string, punctuation -- is left to the ordinary
+    # invalid-id answer.
+    _ITEM_TITLE_RE = re.compile(r"[A-Za-z][A-Za-z0-9 _.,&()'/-]{2,99}")
+
+    async def _resolve_item_titles(
+        self, arguments: Dict[str, Any]
+    ) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+        """Replace a layer TITLE given as an item id with the id.
+
+        A model that has seen a layer's name in an earlier answer
+        sometimes passes it as ``item_id``. When exactly one item of
+        this organisation has that title, the call goes ahead on it
+        and says so; otherwise the refusal lists the items whose title
+        is close, with their ids. Returns (arguments, caveats).
+        """
+        caveats: List[Dict[str, Any]] = []
+        out = dict(arguments)
+        for name, value in arguments.items():
+            if name != "item_id" and not name.endswith("_item_id"):
+                continue
+            if not isinstance(value, str):
+                continue
+            ref = value.strip()
+            if (
+                not ref
+                or self.ITEM_ID_RE.match(ref)
+                or re.fullmatch(r"[0-9a-fA-F]+", ref)
+                or not self._ITEM_TITLE_RE.fullmatch(ref)
+            ):
+                continue
+            try:
+                found = await self._search_org_layers(
+                    "",
+                    self.LAYER_TYPES,
+                    10,
+                    raw_clause='title:"' + ref + '"',
+                )
+            except Exception as exc:
+                logger.info(
+                    "item title lookup failed: %s", type(exc).__name__
+                )
+                continue
+            exact = [
+                i
+                for i in found
+                if str(i.get("title") or "").strip().lower() == ref.lower()
+                and self.ITEM_ID_RE.match(str(i.get("id") or ""))
+            ]
+            if len(exact) == 1:
+                item_id = str(exact[0]["id"]).lower()
+                out[name] = item_id
+                caveats.append(
+                    {
+                        "code": "item_resolved_by_title",
+                        "message": (
+                            f"{name} {ref!r} is a layer's title, not an "
+                            f"item id. This answer is for the one item "
+                            f"with exactly that title, `{item_id}`: "
+                            f"pass that id from now on."
+                        ),
+                    }
+                )
+                continue
+            listing = "; ".join(
+                f"`{i.get('title')}` = `{i.get('id')}`" for i in found[:6]
+            )
+            raise ToolInputError(
+                f"{name} {ref!r} is not an item id (an id is 32 "
+                f"hexadecimal characters). "
+                + (
+                    f"Items with a title like it: {listing}. Pass the id."
+                    if listing
+                    else "No item has that title either: find the id "
+                    "with find_gis_content(topic=...)."
+                )
+            )
+        return out, caveats
 
     def _clean_arguments(
         self, tool_name: str, arguments: Any
@@ -11985,10 +12540,37 @@ class ArcGISHubPlugin(DataPlugin):
                             "message": (
                                 f"These are the features within {near:g} "
                                 f"{near_units} of the point, not only "
-                                f"those that contain it. They are not "
-                                f"ordered by distance and the distance "
-                                f"to each is not returned: narrow the "
-                                f"distance to find the nearest."
+                                f"those that contain it, nearest first. "
+                                f"`distance_{near_units}` is how far "
+                                f"each is from the point (0 when the "
+                                f"point is inside it), measured on "
+                                f"shapes simplified to about a metre."
+                                + (
+                                    f" The {len(records)} listed are "
+                                    f"the nearest of the "
+                                    f"{overflow['total_count']} within "
+                                    f"the distance, not a sample."
+                                    if records
+                                    and isinstance(
+                                        overflow.get("total_count"), int
+                                    )
+                                    and not overflow.get(
+                                        "nearest_not_guaranteed"
+                                    )
+                                    else ""
+                                )
+                                + (
+                                    f" More than "
+                                    f"{self.NEAR_FETCH_LIMIT} features "
+                                    f"are within that distance and only "
+                                    f"that many were measured, so a "
+                                    f"nearer one may be missing: narrow "
+                                    f"the distance or add a `where`."
+                                    if overflow.get(
+                                        "nearest_not_guaranteed"
+                                    )
+                                    else ""
+                                )
                             ),
                         },
                     )

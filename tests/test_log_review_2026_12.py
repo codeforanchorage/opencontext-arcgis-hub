@@ -212,3 +212,468 @@ class TestFindGisContentListsLayersFirst:
         ]
         description = tool.input_schema["properties"]["limit"]["description"]
         assert "EACH" in description and "listed first" in description
+
+
+# ── Round two: fixes 5 to 9 and 11 of the same review ─────────────────
+#
+#   * multi-word topics missed the obvious layer ("street owners",
+#     "right of way");
+#   * a WHERE clause over 2,000 characters was refused;
+#   * a layer's title passed as item_id was refused;
+#   * spatial_query_point with a distance gave neither distances nor an
+#     order, so callers narrowed the distance call after call;
+#   * a line or a point could not be the filter of
+#     spatial_query_polygon, so callers drew thin rectangles;
+#   * a layer's banner of counting traps led every one-record answer.
+
+import httpx  # noqa: E402
+
+from arcgis_hub.where_validator import WhereValidator  # noqa: E402
+from core.interfaces import ToolInputError  # noqa: E402
+
+ITEM = "9" * 32
+LAYER_URL = f"{SVC}/Streets/FeatureServer/0"
+
+
+def _resp(payload):
+    r = Mock()
+    r.status_code = 200
+    r.headers = {"content-type": "application/json"}
+    r.json.return_value = payload
+    r.raise_for_status = Mock()
+    return r
+
+
+class TestNearestFirst:
+    def test_distance_to_each_geometry_type(self, plugin):
+        d = plugin._point_to_esri_geometry_m
+        lon, lat = -149.9, 61.2
+        # 0.001 degree of latitude is about 111.4 m at 61 N.
+        north = d(lon, lat, {"x": lon, "y": lat + 0.001})
+        assert 111.0 < north < 111.8
+        # 0.001 degree of longitude is about 53.8 m there.
+        east = d(lon, lat, {"x": lon + 0.001, "y": lat})
+        assert 53.4 < east < 54.2
+        # A line passing 0.001 degree north, running east-west.
+        line = {"paths": [[[lon - 0.01, lat + 0.001], [lon + 0.01, lat + 0.001]]]}
+        assert abs(d(lon, lat, line) - north) < 0.5
+        # The nearest point of a segment that ends short of the point.
+        short = {"paths": [[[lon + 0.001, lat], [lon + 0.002, lat]]]}
+        assert abs(d(lon, lat, short) - east) < 0.5
+        square = {
+            "rings": [
+                [
+                    [lon - 0.001, lat - 0.001],
+                    [lon - 0.001, lat + 0.001],
+                    [lon + 0.001, lat + 0.001],
+                    [lon + 0.001, lat - 0.001],
+                    [lon - 0.001, lat - 0.001],
+                ]
+            ]
+        }
+        assert d(lon, lat, square) == 0.0
+        assert abs(d(lon + 0.002, lat, square) - east) < 0.5
+        assert d(lon, lat, {"points": [[lon, lat + 0.002], [lon, lat + 0.001]]}) == north
+        assert d(lon, lat, None) is None
+        assert d(lon, lat, {"paths": []}) is None
+
+    def _wire(self, plugin, features, count=None):
+        plugin.get_dataset = AsyncMock(
+            return_value={
+                "id": ITEM,
+                "type": "Feature Service",
+                "url": LAYER_URL,
+            }
+        )
+        plugin._get_meta_json = AsyncMock(
+            return_value={"geometryType": "esriGeometryPoint"}
+        )
+        sent = []
+
+        async def send(method, url, params=None, data=None, **kw):
+            sent.append(params or data)
+            if (params or data).get("returnCountOnly"):
+                return _resp({"count": count})
+            return _resp({"features": features})
+
+        plugin._send = AsyncMock(side_effect=send)
+        return sent
+
+    @pytest.mark.asyncio
+    async def test_rows_come_back_nearest_first_with_the_distance(
+        self, plugin
+    ):
+        lon, lat = -149.9, 61.2
+        features = [
+            {"attributes": {"NAME": "far"},
+             "geometry": {"x": lon, "y": lat + 0.003}},
+            {"attributes": {"NAME": "near"},
+             "geometry": {"x": lon, "y": lat + 0.0001}},
+            {"attributes": {"NAME": "no shape"}, "geometry": None},
+            {"attributes": {"NAME": "mid"},
+             "geometry": {"x": lon, "y": lat + 0.001}},
+        ]
+        sent = self._wire(plugin, features)
+        info = {}
+        rows = await plugin.spatial_query_point(
+            ITEM, lon, lat, limit=3, info=info, distance=500, units="feet"
+        )
+        assert [r["NAME"] for r in rows] == ["near", "mid", "far"]
+        assert rows[0]["distance_feet"] == pytest.approx(36.6, abs=0.3)
+        assert rows[2]["distance_feet"] == pytest.approx(1097, abs=3)
+        # Every feature within the distance was read, not just `limit`.
+        assert sent[0]["resultRecordCount"] == plugin.NEAR_FETCH_LIMIT
+        assert sent[0]["returnGeometry"] == "true"
+        assert info["total_count"] == 4
+        assert info["distance_field"] == "distance_feet"
+        assert "nearest_not_guaranteed" not in info
+
+    @pytest.mark.asyncio
+    async def test_more_than_were_read_is_said(self, plugin):
+        lon, lat = -149.9, 61.2
+        features = [
+            {"attributes": {"NAME": str(i)},
+             "geometry": {"x": lon, "y": lat + 0.0001 * i}}
+            for i in range(plugin.NEAR_FETCH_LIMIT)
+        ]
+        self._wire(plugin, features, count=900)
+        info = {}
+        await plugin.spatial_query_point(
+            ITEM, lon, lat, limit=5, info=info, distance=2, units="miles"
+        )
+        assert info["total_count"] == 900
+        assert info["nearest_not_guaranteed"] is True
+
+    @pytest.mark.asyncio
+    async def test_without_a_distance_nothing_changes(self, plugin):
+        plugin.get_dataset = AsyncMock(
+            return_value={"id": ITEM, "type": "Feature Service", "url": LAYER_URL}
+        )
+        plugin._get_meta_json = AsyncMock(
+            return_value={"geometryType": "esriGeometryPolygon"}
+        )
+        plugin._send = AsyncMock(
+            return_value=_resp({"features": [{"attributes": {"A": 1}}]})
+        )
+        rows = await plugin.spatial_query_point(ITEM, -149.9, 61.2)
+        assert rows == [{"A": 1}]
+        params = plugin._send.await_args.kwargs["params"]
+        assert params["returnGeometry"] == "false"
+        assert params["resultRecordCount"] == 10
+
+
+class TestLineAndPointFilters:
+    LINE = {
+        "type": "LineString",
+        "coordinates": [[-149.886, 61.1267], [-149.886, 61.1249]],
+    }
+
+    def _wire(self, plugin):
+        plugin.get_dataset = AsyncMock(
+            return_value={"id": ITEM, "type": "Feature Service", "url": LAYER_URL}
+        )
+        plugin._send = AsyncMock(
+            return_value=_resp({"features": [{"attributes": {"A": 1}}]})
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_line_with_a_distance_is_sent_as_a_polyline(self, plugin):
+        self._wire(plugin)
+        rows = await plugin.spatial_query_polygon(
+            ITEM, filter_geometry=self.LINE, distance=50, units="feet"
+        )
+        assert rows == [{"A": 1}]
+        sent = plugin._send.await_args.kwargs["data"]
+        assert sent["geometryType"] == "esriGeometryPolyline"
+        assert '"paths":[[[-149.886,61.1267],[-149.886,61.1249]]]' in sent["geometry"]
+        assert sent["distance"] == "50.0"
+        assert sent["units"] == "esriSRUnit_Foot"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "geometry,esri_type,needle",
+        [
+            ({"type": "Point", "coordinates": [-149.9, 61.2]},
+             "esriGeometryPoint", '"x":-149.9'),
+            ({"type": "MultiPoint",
+              "coordinates": [[-149.9, 61.2], [-149.8, 61.1]]},
+             "esriGeometryMultipoint", '"points":[['),
+            ({"type": "MultiLineString",
+              "coordinates": [[[-149.9, 61.2], [-149.8, 61.1]]]},
+             "esriGeometryPolyline", '"paths":[[['),
+            ({"type": "Feature", "geometry": LINE, "properties": {}},
+             "esriGeometryPolyline", '"paths":[[['),
+        ],
+    )
+    async def test_the_other_shapes(self, plugin, geometry, esri_type, needle):
+        self._wire(plugin)
+        await plugin.spatial_query_polygon(
+            ITEM, filter_geometry=geometry, distance=10
+        )
+        sent = plugin._send.await_args.kwargs["data"]
+        assert sent["geometryType"] == esri_type
+        assert needle in sent["geometry"]
+
+    @pytest.mark.asyncio
+    async def test_a_line_without_a_distance_is_refused(self, plugin):
+        self._wire(plugin)
+        with pytest.raises(ToolInputError, match="pass distance"):
+            await plugin.spatial_query_polygon(ITEM, filter_geometry=self.LINE)
+        plugin._send.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "geometry,needle",
+        [
+            ({"type": "LineString", "coordinates": [[-149.9, 61.2]]},
+             "at least two"),
+            ({"type": "LineString",
+              "coordinates": [[61.2, -149.9], [61.1, -149.8]]},
+             "longitude first"),
+            ({"type": "Point", "coordinates": []}, "position must be"),
+            ({"type": "MultiPoint", "coordinates": []}, "no coordinates"),
+            ({"type": "MultiLineString", "coordinates": [1, 2]}, "list of"),
+            ({"type": "LineString", "coordinates": "abc"}, "list of"),
+            ({"type": "MultiPoint", "coordinates": None}, "list of"),
+        ],
+    )
+    async def test_bad_lines_and_points(self, plugin, geometry, needle):
+        self._wire(plugin)
+        with pytest.raises(ToolInputError, match=needle):
+            await plugin.spatial_query_polygon(
+                ITEM, filter_geometry=geometry, distance=10
+            )
+
+    @pytest.mark.asyncio
+    async def test_a_polygon_is_sent_as_before(self, plugin):
+        self._wire(plugin)
+        square = {
+            "type": "Polygon",
+            "coordinates": [
+                [[-149.9, 61.2], [-149.8, 61.2], [-149.8, 61.1],
+                 [-149.9, 61.1], [-149.9, 61.2]]
+            ],
+        }
+        await plugin.spatial_query_polygon(ITEM, filter_geometry=square)
+        sent = plugin._send.await_args.kwargs["data"]
+        assert sent["geometryType"] == "esriGeometryPolygon"
+        assert "distance" not in sent
+
+
+class TestLongWhere:
+    def test_the_limit_is_six_thousand(self):
+        clause = " OR ".join(f"NAME = 'Street {i}'" for i in range(200))
+        assert 2000 < len(clause) < WhereValidator.MAX_LENGTH
+        assert WhereValidator.validate(clause) == clause
+        with pytest.raises(ValueError, match="max length"):
+            WhereValidator.validate("A" * (WhereValidator.MAX_LENGTH + 1))
+
+    @pytest.mark.asyncio
+    async def test_a_long_query_get_goes_as_a_post(self, plugin):
+        plugin.client = Mock()
+        plugin.client.get = AsyncMock(return_value=_resp({}))
+        plugin.client.post = AsyncMock(return_value=_resp({}))
+        long_params = {"where": "X = 1 OR " * 300 + "X = 2", "f": "json"}
+        await plugin._send("get", f"{LAYER_URL}/query", params=long_params)
+        plugin.client.get.assert_not_awaited()
+        assert plugin.client.post.await_args.kwargs["data"] == long_params
+
+    @pytest.mark.asyncio
+    async def test_short_gets_and_other_urls_are_left_alone(self, plugin):
+        plugin.client = Mock()
+        plugin.client.get = AsyncMock(return_value=_resp({}))
+        plugin.client.post = AsyncMock(return_value=_resp({}))
+        await plugin._send("get", f"{LAYER_URL}/query", params={"where": "1=1"})
+        long_params = {"q": "x" * 4000}
+        await plugin._send(
+            "get", "https://example.maps.arcgis.com/sharing/rest/search",
+            params=long_params,
+        )
+        assert plugin.client.get.await_count == 2
+        plugin.client.post.assert_not_awaited()
+
+
+class TestItemTitleInPlaceOfAnId:
+    @pytest.mark.asyncio
+    async def test_one_exact_title_is_used_and_said(self, plugin):
+        hosted = _service("PropertyInformation_Hosted", "5" * 32)
+        other = _service("PropertyInformation_Hosted_Old", "6" * 32)
+        plugin._search_org_layers = AsyncMock(return_value=[other, hosted])
+        args, caveats = await plugin._resolve_item_titles(
+            {"item_id": "propertyinformation_hosted", "where": "1=1"}
+        )
+        assert args == {"item_id": "5" * 32, "where": "1=1"}
+        (caveat,) = caveats
+        assert caveat["code"] == "item_resolved_by_title"
+        assert "5" * 32 in caveat["message"]
+        clause = plugin._search_org_layers.await_args.kwargs["raw_clause"]
+        assert clause == 'title:"propertyinformation_hosted"'
+
+    @pytest.mark.asyncio
+    async def test_no_exact_title_lists_the_close_ones(self, plugin):
+        plugin._search_org_layers = AsyncMock(
+            return_value=[_service("Streets_Hosted", "7" * 32)]
+        )
+        with pytest.raises(ToolInputError) as err:
+            await plugin._resolve_item_titles({"filter_item_id": "Streets"})
+        assert "`Streets_Hosted` = `" + "7" * 32 in str(err.value)
+        assert "filter_item_id 'Streets' is not an item id" in str(err.value)
+
+    @pytest.mark.asyncio
+    async def test_no_title_at_all(self, plugin):
+        plugin._search_org_layers = AsyncMock(return_value=[])
+        with pytest.raises(ToolInputError, match="find_gis_content"):
+            await plugin._resolve_item_titles({"item_id": "Nothing Like It"})
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "value",
+        ["9" * 32, "abc123", "x", "https://example.com/a", 'a"b c', "", 7],
+    )
+    async def test_ids_and_non_titles_cost_no_search(self, plugin, value):
+        plugin._search_org_layers = AsyncMock()
+        args, caveats = await plugin._resolve_item_titles({"item_id": value})
+        assert args == {"item_id": value} and caveats == []
+        plugin._search_org_layers.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_failed_lookup_leaves_the_ordinary_answer(self, plugin):
+        plugin._search_org_layers = AsyncMock(
+            side_effect=httpx.ConnectError("down")
+        )
+        args, caveats = await plugin._resolve_item_titles(
+            {"item_id": "Streets_Hosted"}
+        )
+        assert args == {"item_id": "Streets_Hosted"} and caveats == []
+
+    @pytest.mark.asyncio
+    async def test_the_note_leads_the_answer(self, plugin):
+        plugin._search_org_layers = AsyncMock(
+            return_value=[_service("Zoning_Hosted", "8" * 32)]
+        )
+        plugin.get_dataset = AsyncMock(
+            return_value={
+                "id": "8" * 32, "title": "Zoning_Hosted",
+                "type": "Feature Service", "url": LAYER_URL,
+            }
+        )
+        result = await plugin.execute_tool(
+            "get_item_details", {"item_id": "Zoning_Hosted"}
+        )
+        assert result.success, result.error_message
+        assert result.content[0]["text"].startswith(
+            "**NOTE:** item_id 'Zoning_Hosted' is a layer's title"
+        )
+        assert plugin.get_dataset.await_args.args == ("8" * 32,)
+
+
+class TestBriefBanner:
+    FULL = "FULL BANNER"
+    BRIEF = "brief note"
+
+    def _plugin(self, plugin):
+        plugin._query_result_banner = lambda item_id: self.FULL
+        plugin._query_result_banner_brief = lambda item_id: self.BRIEF
+        return plugin
+
+    @pytest.mark.parametrize(
+        "summary,expected",
+        [
+            ({"returned": 1, "total_count": 1, "truncated": False}, "brief note"),
+            ({"returned": 5, "total_count": None, "truncated": False}, "brief note"),
+            ({"returned": 0, "total_count": 0, "truncated": False}, "brief note"),
+            ({"returned": 6, "total_count": 6, "truncated": False}, "FULL BANNER"),
+            # limit=1 to read a total: one row, 98,000 matches.
+            ({"returned": 1, "total_count": 98000, "truncated": True}, "FULL BANNER"),
+            ({"returned": 1, "total_count": None, "truncated": True}, "FULL BANNER"),
+            ({"groups": 3}, "FULL BANNER"),
+        ],
+    )
+    def test_which_banner(self, plugin, summary, expected):
+        structured = {"summary": summary, "caveats": []}
+        text = self._plugin(plugin)._apply_result_banner(
+            ITEM, "rows", structured
+        )
+        assert text == f"{expected}\n\nrows"
+        assert structured["caveats"][0] == {
+            "code": "layer_notes", "message": expected,
+        }
+
+    def test_no_brief_text_means_the_full_banner(self, plugin):
+        plugin._query_result_banner = lambda item_id: self.FULL
+        text = plugin._apply_result_banner(
+            ITEM, "rows", {"summary": {"returned": 1}, "caveats": []}
+        )
+        assert text.startswith(self.FULL)
+
+
+class TestRelatedAndTitleWordLayers:
+    def test_whole_topic_synonyms_and_tidy_swaps(self):
+        class P(ExamplePlugin):
+            TOPIC_SYNONYMS = {
+                "right of way": ("easements",),
+                "centerlines": ("streets",),
+            }
+
+        assert P._topic_alternatives("Right-of-Way") == ["easements"]
+        assert P._topic_alternatives("street centerlines") == ["streets"]
+        assert P._topic_alternatives("rail centerlines") == ["rail streets"]
+
+    @pytest.mark.asyncio
+    async def test_title_word_layers_follow_a_single_direct_hit(self, plugin):
+        crash = _service("Crash_Network", "1" * 32)
+        streets = _service("Streets_Hosted", "2" * 32)
+        owners = _service("Street_Owners", "3" * 32)
+        asked = []
+
+        async def run_search(q, limit, sort_field="relevance"):
+            asked.append(q)
+            if "title:(street OR owners)" in q:
+                return [crash, streets, owners]
+            if "group:" in q:
+                return []
+            return [crash]
+
+        plugin._run_search = AsyncMock(side_effect=run_search)
+        text, structured = await plugin._find_gis_content(
+            {"topic": "street owners"}
+        )
+        _valid(ExamplePlugin.ITEM_SEARCH_OUTPUT_SCHEMA, structured)
+        assert [i["title"] for i in structured["items"]] == [
+            "Crash_Network", "Streets_Hosted", "Street_Owners",
+        ]
+        assert structured["caveats"][0]["code"] == "title_word_layers"
+        assert "Streets_Hosted, Street_Owners" in structured["caveats"][0]["message"]
+        assert "> **ALSO LISTED:**" in text
+
+    @pytest.mark.asyncio
+    async def test_enough_direct_hits_cost_no_extra_search(self, plugin):
+        hits = [_service(f"Storm_{i}", str(i) * 32) for i in (1, 2, 3)]
+        plugin._run_search = AsyncMock(side_effect=[[], hits])
+        _, structured = await plugin._find_gis_content({"topic": "storm drain"})
+        assert plugin._run_search.await_count == 2
+        assert len(structured["items"]) == 3
+
+    @pytest.mark.asyncio
+    async def test_a_single_word_costs_no_extra_search(self, plugin):
+        plugin._run_search = AsyncMock(
+            side_effect=[[], [_service("Zoning_Hosted", "1" * 32)]]
+        )
+        await plugin._find_gis_content({"topic": "zoning"})
+        assert plugin._run_search.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_a_failed_extra_search_changes_nothing(self, plugin):
+        crash = _service("Crash_Network", "1" * 32)
+
+        async def run_search(q, limit, sort_field="relevance"):
+            if "title:(" in q:
+                raise RuntimeError("portal down")
+            return [] if "group:" in q else [crash]
+
+        plugin._run_search = AsyncMock(side_effect=run_search)
+        _, structured = await plugin._find_gis_content({"topic": "street owners"})
+        assert [i["title"] for i in structured["items"]] == ["Crash_Network"]
+        assert "title_word_layers" not in [
+            c["code"] for c in structured["caveats"]
+        ]

@@ -451,7 +451,12 @@ class TestTopicSynonym:
         assert _text(result).startswith("**NOTE:** Nothing is catalogued")
 
     @pytest.mark.asyncio
-    async def test_a_topic_with_hits_of_its_own_is_left_alone(self, plugin):
+    async def test_a_topic_with_hits_of_its_own_keeps_them_first(
+        self, plugin
+    ):
+        # Its own hits lead; the layers under the related term follow,
+        # and the answer says which those are. ("right of way" found
+        # one land-use plan of its own and not the easements layer.)
         own = {**HISTORIC, "id": "d" * 32, "title": "Landmark Trees"}
         asked, plugin._run_search = _search_by(
             {"landmarks": own, "historic": HISTORIC}
@@ -460,9 +465,17 @@ class TestTopicSynonym:
             "find_gis_content", {"topic": "landmarks"}
         )
         s = result.structured_content
-        assert [i["title"] for i in s["items"]] == ["Landmark Trees"]
-        assert "topic_synonym" not in [c["code"] for c in s["caveats"]]
-        assert not any("(historic)" in q for q in asked)
+        assert [i["title"] for i in s["items"]] == [
+            "Landmark Trees",
+            "Historic Sites",
+        ]
+        codes = [c["code"] for c in s["caveats"]]
+        assert "topic_synonym" not in codes
+        (related,) = [
+            c for c in s["caveats"] if c["code"] == "related_term_layers"
+        ]
+        assert "Historic Sites" in related["message"]
+        assert "ALSO LISTED" in _text(result)
 
     @pytest.mark.asyncio
     async def test_a_topic_without_synonyms_costs_no_extra_search(

@@ -112,6 +112,31 @@ not format-clean.
 
 ## Releases
 
+**1.7.0** -- six changes from the same week of logs:
+
+- **`spatial_query_point` with a distance returns the nearest first**,
+  each row with `distance_<units>` from the point (0 inside a polygon).
+  It reads up to 200 features within the distance and measures each, and
+  says when more than that are in range. Callers used to narrow the
+  distance call after call to learn which feature was closest.
+- **`spatial_query_polygon` takes a line or a point as `filter_geometry`**
+  when a `distance` is given: LineString, MultiLineString, Point,
+  MultiPoint. A client had drawn thin rectangles along street segments,
+  eleven calls in a row.
+- **`find_gis_content` on a topic of several words** also lists layers
+  whose title has one of the words when at most one queryable layer
+  matches them all ('street owners' found a crash layer and none of the
+  street layers). A topic with a synonym lists the layers under the
+  related term after its own hits, not only when it finds nothing, and
+  `TOPIC_SYNONYMS` may be keyed by a whole topic ('right of way').
+- **A layer's title passed as an item id** is used when exactly one item
+  has that title (caveat `item_resolved_by_title`); otherwise the
+  refusal lists the items with a title like it and their ids.
+- **WHERE clauses up to 6,000 characters** (was 2,000). A GET to a
+  layer's `/query` with a long query string is sent as a POST.
+- **`_query_result_banner_brief`**: a deployment's layer banner can have
+  a one-line form, used on a complete result of at most 5 records.
+
 **1.6.1** -- two discovery fixes from a week of production logs:
 
 - **`search_layers_by_field` without `service_keyword`** used the field

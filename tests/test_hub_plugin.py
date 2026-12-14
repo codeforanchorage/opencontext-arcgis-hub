@@ -12,6 +12,8 @@ from pydantic import ValidationError
 
 from core.interfaces import ToolInputError
 
+from arcgis_hub.where_validator import WhereValidator
+
 from tests.profile import ExampleConfig, ExamplePlugin
 
 
@@ -1445,9 +1447,9 @@ class TestAggregateSecurity:
 
     @pytest.mark.asyncio
     async def test_agg_where_rejects_oversized_payload(self, plugin):
-        # WhereValidator caps at 2000 chars. Anything above that is a
+        # WhereValidator caps the length. Anything above that is a
         # likely cache-busting or fuzz attempt — reject.
-        huge = "A" * 3000
+        huge = "A" * (WhereValidator.MAX_LENGTH + 1)
         with pytest.raises(ValueError):
             await plugin._aggregate_by_polygon(
                 {
