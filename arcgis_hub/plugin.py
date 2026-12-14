@@ -3149,9 +3149,13 @@ class ArcGISHubPlugin(DataPlugin):
         )
         city = self.plugin_config.city_name
         gallery_url = self.plugin_config.gallery_url
+        # Data layers first, viewers after: the question is nearly
+        # always answered from a queryable layer, and a caller that
+        # asked for a few results read four viewers before the first
+        # layer it could use.
         records = [
-            self._item_record(i, "gallery") for i in gallery_results
-        ] + [self._item_record(i, "layers") for i in layer_results]
+            self._item_record(i, "layers") for i in layer_results
+        ] + [self._item_record(i, "gallery") for i in gallery_results]
 
         relaxed_words: List[str] = []
         if not gallery_results and not layer_results:
@@ -3179,9 +3183,11 @@ class ArcGISHubPlugin(DataPlugin):
                 layer_results = any_layers
                 relaxed_words = words
                 records = [
+                    self._item_record(i, "layers") for i in layer_results
+                ] + [
                     self._item_record(i, "gallery")
                     for i in gallery_results
-                ] + [self._item_record(i, "layers") for i in layer_results]
+                ]
 
         if not gallery_results and not layer_results:
             retry = (
@@ -3223,6 +3229,8 @@ class ArcGISHubPlugin(DataPlugin):
                 f"a word with the topic."
             )
             text += f"> **PARTIAL MATCH:** {relaxed_note}\n\n"
+        if layer_results:
+            text += self._format_layer_section(layer_results, topic)
         if gallery_results:
             text += (
                 f"### {self.TEXT['gallery_section_title']} "
@@ -3231,8 +3239,6 @@ class ArcGISHubPlugin(DataPlugin):
             )
             for item in gallery_results:
                 text += self._format_summary(item)
-        if layer_results:
-            text += self._format_layer_section(layer_results, topic)
         text += (
             "\n---\n"
             "**NEXT STEPS** (pick based on the user's question):\n"
@@ -3926,15 +3932,62 @@ class ArcGISHubPlugin(DataPlugin):
             f"orgid:{self.plugin_config.org_id}",
             f"({type_filter})",
         ]
-        # Without a text filter, ArcGIS ranks the catalog by global popularity
-        # and the top-`limit` pool skips less-trafficked services. Fall back to
-        # the field_keyword so the sample is at least biased toward services
-        # whose titles/descriptions mention the attribute of interest.
+        # With a service_keyword, inspect the services it finds. Without
+        # one, inspect the services whose own text mentions the field
+        # keyword and fill the rest of the pool with the most-viewed
+        # services. The field keyword alone used to be the service
+        # filter: 'ROW' matched no service title, so nothing was
+        # inspected and the answer blamed a service_keyword the caller
+        # never gave.
         effective_service_filter = service_keyword or field_keyword
         scoped_filter = self._user_query_clause(effective_service_filter)
-        if scoped_filter:
-            clauses.append(scoped_filter)
-        candidates = await self._run_search(" AND ".join(clauses), limit)
+        named = await self._run_search(
+            " AND ".join(clauses + ([scoped_filter] if scoped_filter else [])),
+            limit,
+        )
+        candidates = list(named)
+        filled = 0
+        if not service_keyword and len(candidates) < limit:
+            try:
+                popular = await self._run_search(
+                    " AND ".join(clauses), limit, sort_field="numViews"
+                )
+            except Exception as exc:
+                logger.info(
+                    "search_layers_by_field most-viewed fill failed: %s",
+                    type(exc).__name__,
+                )
+                popular = []
+            seen_ids = {c.get("id") for c in candidates}
+            for item in popular:
+                if len(candidates) >= limit:
+                    break
+                if item.get("id") in seen_ids:
+                    continue
+                seen_ids.add(item.get("id"))
+                candidates.append(item)
+                filled += 1
+        if service_keyword:
+            pool_note = f"the services matching '{service_keyword}'"
+        elif named and filled:
+            pool_note = (
+                f"the {len(named)} service(s) that mention "
+                f"'{field_keyword}' plus the {filled} most-viewed others"
+            )
+        elif filled:
+            pool_note = f"the {filled} most-viewed services"
+        else:
+            pool_note = f"the services that mention '{field_keyword}'"
+        broaden = (
+            "Try a different `service_keyword`."
+            if service_keyword
+            else (
+                f"This reads at most {limit} services per call, so a "
+                f"field on a service not listed is not ruled out: pass "
+                f"`service_keyword` naming the kind of layer (e.g. "
+                f"'streets', 'parcels') to inspect those services."
+            )
+        )
 
         def _structured(
             matches: List[Dict[str, Any]],
@@ -4124,9 +4177,9 @@ class ArcGISHubPlugin(DataPlugin):
                     "code": "no_matching_fields",
                     "message": (
                         f"None of the {len(candidates)} services "
-                        f"inspected contain fields matching "
-                        f"'{field_keyword}'. Try a different "
-                        "service_keyword to broaden the search."
+                        f"inspected ({pool_note}) contain fields "
+                        f"matching '{field_keyword}'. "
+                        + broaden.replace("`", "")
                     ),
                 },
             )
@@ -4134,23 +4187,19 @@ class ArcGISHubPlugin(DataPlugin):
             inspected = "\n".join(
                 f"- {item.get('title', 'Untitled')}" for item in candidates
             )
-            filter_note = (
-                f"pre-filtered by '{service_keyword}'"
-                if service_keyword
-                else f"auto-filtered by field_keyword '{field_keyword}'"
-            )
             return (
                 f"None of the {len(candidates)} {city} services inspected "
-                f"contain fields matching '{field_keyword}' ({filter_note}).\n\n"
+                f"contain fields matching '{field_keyword}' "
+                f"(inspected: {pool_note}).\n\n"
                 f"Inspected services:\n{inspected}\n\n"
-                f"Try a different `service_keyword` to broaden the search."
+                f"{broaden}"
                 f"{partial_note}"
             ), structured
 
         text = (
             f"## {city} Layers with '{field_keyword}' Fields\n\n"
             f"Found {len(matches)} layer(s) with matching fields "
-            f"(checked {len(candidates)} services):\n\n"
+            f"(checked {len(candidates)} services: {pool_note}):\n\n"
         )
         for m in matches:
             item = m["item"]
@@ -10367,7 +10416,12 @@ class ArcGISHubPlugin(DataPlugin):
                         },
                         "limit": {
                             "type": "integer",
-                            "description": "Max results per source (default 8).",
+                            "description": (
+                                "Max results from EACH of the two "
+                                "sources (default 8): up to this many "
+                                "data layers, listed first, and up to "
+                                "this many gallery viewers after them."
+                            ),
                             "default": 8,
                         },
                     },

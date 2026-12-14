@@ -112,6 +112,17 @@ not format-clean.
 
 ## Releases
 
+**1.6.1** -- two discovery fixes from a week of production logs:
+
+- **`search_layers_by_field` without `service_keyword`** used the field
+  keyword as the service filter, so a keyword no service title mentions
+  ('ROW') inspected nothing and the answer blamed a `service_keyword`
+  the caller never gave. It now inspects the services that mention the
+  keyword and fills the pool with the most-viewed services, says which
+  pool it read, and says a field elsewhere is not ruled out.
+- **`find_gis_content` lists data layers before gallery viewers**, in
+  the text and in `items`. `limit` is documented as per source.
+
 **1.6.0** — one new tool and two additions, from the same review of
 production use:
 
