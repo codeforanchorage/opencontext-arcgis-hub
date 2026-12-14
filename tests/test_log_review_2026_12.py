@@ -739,3 +739,172 @@ class TestNearestFirstIsNotCalledASample:
         d = plugin._point_to_esri_geometry_m
         across = d(179.999, 52.0, {"x": -179.999, "y": 52.0})
         assert 130 < across < 145
+
+
+# ── Older accuracy findings from the same review ──────────────────────
+
+import datetime  # noqa: E402
+
+
+def _ms(*parts):
+    return int(
+        datetime.datetime(*parts, tzinfo=datetime.timezone.utc).timestamp()
+        * 1000
+    )
+
+
+class TestDatetimeColumnsKeepMidnight:
+    """2026-12-14 15:00 AKST is 2026-12-15T00:00:00Z. Printed as the
+    bare date 2026-12-15 it read as the next day."""
+
+    MIDNIGHT = _ms(2026, 12, 15)
+    AFTERNOON = _ms(2026, 12, 14, 21, 30)
+
+    def test_a_column_with_times_prints_midnight_as_a_moment(self, plugin):
+        records = [{"EDITED": self.MIDNIGHT}, {"EDITED": self.AFTERNOON}]
+        text, structured = plugin._format_query_results(
+            records, 10, date_fields={"EDITED"}
+        )
+        assert [r["EDITED"] for r in structured["rows"]] == [
+            "2026-12-15T00:00:00Z", "2026-12-14T21:30:00Z",
+        ]
+        assert "EDITED: 2026-12-15T00:00:00Z" in text
+
+    def test_a_date_only_column_is_still_a_bare_date(self, plugin):
+        records = [{"PUBDATE": self.MIDNIGHT}, {"PUBDATE": _ms(2026, 12, 6)},
+                   {"PUBDATE": None}]
+        _, structured = plugin._format_query_results(
+            records, 10, date_fields={"PUBDATE"}
+        )
+        assert [r["PUBDATE"] for r in structured["rows"]] == [
+            "2026-12-15", "2026-12-06", None,
+        ]
+
+    def test_each_column_is_judged_on_its_own(self, plugin):
+        records = [{"PUBDATE": self.MIDNIGHT, "EDITED": self.MIDNIGHT},
+                   {"PUBDATE": self.MIDNIGHT, "EDITED": self.AFTERNOON}]
+        _, structured = plugin._format_query_results(
+            records, 10, date_fields={"PUBDATE", "EDITED"}
+        )
+        assert structured["rows"][0] == {
+            "PUBDATE": "2026-12-15", "EDITED": "2026-12-15T00:00:00Z",
+        }
+
+    def test_helpers(self, plugin):
+        assert plugin._has_time_of_day([None, "", self.MIDNIGHT]) is False
+        assert plugin._has_time_of_day([self.MIDNIGHT, self.AFTERNOON]) is True
+        assert plugin._has_time_of_day(["x", True]) is False
+        assert plugin._ms_to_iso_smart(self.MIDNIGHT) == "2026-12-15"
+        assert (
+            plugin._ms_to_iso_smart(self.MIDNIGHT, keep_time=True)
+            == "2026-12-15T00:00:00Z"
+        )
+
+
+MERCATOR_META = {
+    "extent": {
+        # Anchorage in Web Mercator metres (about 61.2 N).
+        "xmin": -16720000, "ymin": 8650000, "xmax": -16640000, "ymax": 8690000,
+        "spatialReference": {"wkid": 102100, "latestWkid": 3857},
+    }
+}
+
+
+class TestMercatorMeasureCaveat:
+    def test_area_and_length_factors_at_anchorage(self, plugin):
+        caveat = plugin._mercator_measure_caveat(
+            ["NAME", "Shape__Area", "Shape__Length"], MERCATOR_META
+        )
+        assert caveat["code"] == "web_mercator_measure"
+        message = caveat["message"]
+        # sec^2(61.2) is about 4.3; sec(61.2) about 2.08.
+        assert "`Shape__Area` is about 4.3" in message
+        assert "`Shape__Length` is about 2.0" in message
+        assert "Near latitude 61." in message
+
+    @pytest.mark.parametrize(
+        "fields,meta",
+        [
+            (["NAME", "Acres"], MERCATOR_META),
+            (["Shape__Area"], {"extent": {"spatialReference": {"wkid": 4326},
+                                           "ymin": 61, "ymax": 62}}),
+            (["Shape__Area"], {"extent": {"spatialReference": {"wkid": 3338},
+                                           "ymin": 1, "ymax": 2}}),
+            (["Shape__Area"], {}),
+            (["Shape__Area"], None),
+            (None, MERCATOR_META),
+        ],
+    )
+    def test_no_caveat_when_it_does_not_apply(self, plugin, fields, meta):
+        assert plugin._mercator_measure_caveat(fields, meta) is None
+
+    def test_other_spellings(self, plugin):
+        for name in ("Shape_Area", "SHAPE.AREA", "Shape.STArea()"):
+            assert plugin._mercator_measure_caveat([name], MERCATOR_META)
+        for name in ("Shape_Length", "SHAPE.LEN", "Shape.STLength()"):
+            assert plugin._mercator_measure_caveat([name], MERCATOR_META)
+        assert plugin._mercator_measure_caveat(["Length_ft"], MERCATOR_META) is None
+
+
+class TestLikeEscaping:
+    def _wire(self, plugin):
+        plugin._item_layer_url = AsyncMock(return_value=LAYER_URL)
+        plugin._resolve_layer_url = AsyncMock(return_value=LAYER_URL)
+        plugin._fetch_layer_meta = AsyncMock(
+            return_value={"fields": [{"name": "ZONE", "type": "esriFieldTypeString"}]}
+        )
+        plugin._send = AsyncMock(
+            return_value=_resp({"features": [{"attributes": {"ZONE": "R_2"}}]})
+        )
+
+    async def _where(self, plugin, like):
+        self._wire(plugin)
+        await plugin._get_distinct_values(
+            {"item_id": ITEM, "field": "ZONE", "like": like}
+        )
+        call = plugin._send.await_args
+        return (call.kwargs.get("params") or call.kwargs.get("data"))["where"]
+
+    @pytest.mark.asyncio
+    async def test_an_underscore_is_an_underscore(self, plugin):
+        assert await self._where(plugin, "R_2") == "ZONE LIKE '%R!_2%' ESCAPE '!'"
+
+    @pytest.mark.asyncio
+    async def test_percent_and_the_escape_character_itself(self, plugin):
+        assert (
+            await self._where(plugin, "50%!")
+            == "ZONE LIKE '%50!%!!%' ESCAPE '!'"
+        )
+
+    @pytest.mark.asyncio
+    async def test_plain_text_is_sent_as_before(self, plugin):
+        assert await self._where(plugin, "R-2") == "ZONE LIKE '%R-2%'"
+        assert await self._where(plugin, "O'Malley") == "ZONE LIKE '%O''Malley%'"
+
+
+class TestEllipsoidalBuffer:
+    def test_metres_per_degree_at_anchorage(self, plugin):
+        m_lat, m_lon = plugin._metres_per_degree(61.2)
+        assert m_lat == pytest.approx(111433, abs=30)
+        assert m_lon == pytest.approx(53780, abs=60)
+
+    def test_half_a_mile_east_measures_half_a_mile(self, plugin):
+        lat = 61.2
+        _, m_lon = plugin._metres_per_degree(lat)
+        half_mile = 804.672
+        d_lon = half_mile / m_lon
+        square = {
+            "type": "Polygon",
+            "coordinates": [[[-150.0, lat - 0.01], [-150.0, lat + 0.01],
+                             [-149.99, lat + 0.01], [-149.99, lat - 0.01],
+                             [-150.0, lat - 0.01]]],
+        }
+        got = plugin._point_to_geometry_distance_m(
+            square, (-149.99 + d_lon, lat)
+        )
+        assert got == pytest.approx(half_mile, abs=0.05)
+        # ...and agrees with the distance spatial_query_point reports.
+        other = plugin._point_to_esri_geometry_m(
+            -149.99 + d_lon, lat, {"x": -149.99, "y": lat}
+        )
+        assert other == pytest.approx(got, abs=0.05)

@@ -4464,6 +4464,38 @@ class TestCoverageByPolygon:
         assert "all (no coverage filter)" in text
 
     @pytest.mark.asyncio
+    async def test_a_capped_run_is_not_presented_as_complete(self, plugin):
+        """The headline read "N of 800 targets fall in the band" and the
+        note under the table said the count was exact; the cap was the
+        last italic line and the summary had no flag."""
+        targets = [self._target("A", 1000.0, 0), self._target("B", 200.0, 2)]
+        overlay = [self._bldg(1, 0.5, 100.0), self._bldg(2, 2.5, 100.0)]
+        p1, p2, p3, p4 = self._patches(plugin, targets, overlay)
+        with p1, p2, p3, p4:
+            text, structured = await plugin._coverage_by_polygon({
+                "target_item_id": "a" * 32,
+                "overlay_item_id": "b" * 32,
+                "target_id_field": "Parcel_ID",
+                "max_targets": 2,
+            })
+        assert text.index("**PARTIAL: more than 2 targets") < text.index(
+            "2 of 2 measured targets fall in the band"
+        )
+        assert structured["summary"]["truncated"] is True
+        codes = [c["code"] for c in structured["caveats"]]
+        assert "target_cap_reached" in codes
+        # A complete run says neither.
+        p1, p2, p3, p4 = self._patches(plugin, targets, overlay)
+        with p1, p2, p3, p4:
+            text, structured = await plugin._coverage_by_polygon({
+                "target_item_id": "a" * 32,
+                "overlay_item_id": "b" * 32,
+                "target_id_field": "Parcel_ID",
+            })
+        assert "PARTIAL" not in text
+        assert structured["summary"]["truncated"] is False
+
+    @pytest.mark.asyncio
     async def test_band_min_and_max(self, plugin):
         targets = [
             self._target("A", 1000.0, 0),  # 10%

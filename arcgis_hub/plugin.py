@@ -654,21 +654,58 @@ class ArcGISHubPlugin(DataPlugin):
         return f"{text}\n\n_Retrieved: {retrieved_at}_"
 
     @staticmethod
-    def _ms_to_iso_smart(ms: Any) -> Any:
+    def _ms_to_iso_smart(ms: Any, keep_time: bool = False) -> Any:
         # Midnight UTC -> date-only (preserves output for true date fields
         # like effective/inspection dates). Non-midnight -> full ISO so we
         # don't silently drop the time-of-day on real datetime fields.
         # On failure, return the raw value rather than a placeholder --
         # losing the data is worse than showing the epoch ms.
+        #
+        # ``keep_time`` is for a column known to hold times of day (see
+        # _has_time_of_day): there a value at exactly 00:00:00 UTC is a
+        # moment, 3 PM the day before in Alaska, and printing it as a
+        # bare date put it on the wrong day.
         if ms is None or ms == "":
             return ms
         try:
             dt = datetime.fromtimestamp(int(ms) / 1000, tz=timezone.utc)
         except (ValueError, TypeError, OSError):
             return ms
-        if dt.hour == dt.minute == dt.second == dt.microsecond == 0:
+        if (
+            not keep_time
+            and dt.hour == dt.minute == dt.second == dt.microsecond == 0
+        ):
             return dt.strftime("%Y-%m-%d")
         return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    @staticmethod
+    def _has_time_of_day(values: Any) -> bool:
+        """True when any of these epoch-millisecond values is not at
+        midnight UTC, i.e. the column holds moments, not calendar dates."""
+        for v in values:
+            if v is None or v == "" or isinstance(v, bool):
+                continue
+            try:
+                if int(v) % 86_400_000 != 0:
+                    return True
+            except (TypeError, ValueError):
+                continue
+        return False
+
+    @classmethod
+    def _timed_date_fields(
+        cls, records: Any, date_fields: Optional[set]
+    ) -> set:
+        """The date fields of a result that hold times of day."""
+        if not date_fields:
+            return set()
+        return {
+            f
+            for f in date_fields
+            if cls._has_time_of_day(
+                r.get(f) for r in records if isinstance(r, dict)
+            )
+        }
 
     def _format_details(self, item: Dict[str, Any]) -> str:
         title = item.get("title", "Untitled")
@@ -1045,11 +1082,14 @@ class ArcGISHubPlugin(DataPlugin):
         value: Any,
         date_fields: Optional[set],
         coded_domains: Optional[Dict[str, Dict[Any, str]]],
+        timed_fields: Optional[set] = None,
     ) -> Any:
         """Date + coded-domain rendering shared by the per-record block
         and compact table formats."""
         if date_fields and key in date_fields and value is not None:
-            return self._ms_to_iso_smart(value)
+            return self._ms_to_iso_smart(
+                value, keep_time=bool(timed_fields and key in timed_fields)
+            )
         if (
             coded_domains
             and key in coded_domains
@@ -1178,6 +1218,7 @@ class ArcGISHubPlugin(DataPlugin):
         # The spatial callers pass a total only when their page was cut
         # (see _spatial_overflow); when even that count failed they
         # pass limit_reached, handled just below.
+        timed_fields = self._timed_date_fields(records, date_fields)
         truncated = (
             total_count is not None
             and len(records) > 0
@@ -1588,6 +1629,7 @@ class ArcGISHubPlugin(DataPlugin):
                                 record.get(k),
                                 date_fields,
                                 coded_domains,
+                                timed_fields,
                             )
                         )
                         for k in columns
@@ -1602,7 +1644,7 @@ class ArcGISHubPlugin(DataPlugin):
                     if key == "__geometry__":
                         continue
                     value = self._render_field_value(
-                        key, value, date_fields, coded_domains
+                        key, value, date_fields, coded_domains, timed_fields
                     )
                     lines.append(f"  {key}: {value}")
                 if geometry is not None:
@@ -1637,7 +1679,9 @@ class ArcGISHubPlugin(DataPlugin):
             if date_fields:
                 for k in date_fields:
                     if k in row:
-                        row[k] = self._ms_to_iso_smart(row[k])
+                        row[k] = self._ms_to_iso_smart(
+                            row[k], keep_time=k in timed_fields
+                        )
             geometry = record.get("__geometry__")
             if geometry is not None:
                 # Full geometry, not the character-clipped rendering the
@@ -2241,11 +2285,7 @@ class ArcGISHubPlugin(DataPlugin):
         """
         if not isinstance(geometry, dict):
             return None
-        phi = math.radians(lat)
-        m_lat = (
-            111132.92 - 559.82 * math.cos(2 * phi) + 1.175 * math.cos(4 * phi)
-        )
-        m_lon = 111412.84 * math.cos(phi) - 93.5 * math.cos(3 * phi)
+        m_lat, m_lon = ArcGISHubPlugin._metres_per_degree(lat)
 
         def xy(pos: Any) -> Optional[Tuple[float, float]]:
             try:
@@ -5421,6 +5461,22 @@ class ArcGISHubPlugin(DataPlugin):
     _M_PER_DEG_LAT = 111195.0
 
     @staticmethod
+    def _metres_per_degree(lat: float) -> Tuple[float, float]:
+        """(metres per degree of latitude, per degree of longitude) on
+        the WGS84 ellipsoid at ``lat``.
+
+        The spherical constant above is 0.2% short north-south and 0.4%
+        short east-west at 61 N, so a half-mile buffer reached about
+        3 m less than half a mile -- and disagreed with the distances
+        spatial_query_point reports.
+        """
+        phi = math.radians(lat)
+        return (
+            111132.92 - 559.82 * math.cos(2 * phi) + 1.175 * math.cos(4 * phi),
+            111412.84 * math.cos(phi) - 93.5 * math.cos(3 * phi),
+        )
+
+    @staticmethod
     def _lon_delta(lon: float, origin: float) -> float:
         """``lon - origin`` in degrees, the short way round the globe."""
         d = lon - origin
@@ -5471,10 +5527,13 @@ class ArcGISHubPlugin(DataPlugin):
         # cuts geometry at +/-180, so a point at 179.9 and a shoreline
         # at -179.9 are 0.2 degrees apart, not 359.8: without this a
         # buffer never reached across the line (western Aleutians).
-        ax = cls._lon_delta(a[0], px) * cls._M_PER_DEG_LAT * lat_scale
-        ay = (a[1] - py) * cls._M_PER_DEG_LAT
-        bx = cls._lon_delta(b[0], px) * cls._M_PER_DEG_LAT * lat_scale
-        by = (b[1] - py) * cls._M_PER_DEG_LAT
+        # (`lat_scale` is kept for callers; the figures now come from
+        # the ellipsoid at the point's own latitude.)
+        m_lat, m_lon = cls._metres_per_degree(py)
+        ax = cls._lon_delta(a[0], px) * m_lon
+        ay = (a[1] - py) * m_lat
+        bx = cls._lon_delta(b[0], px) * m_lon
+        by = (b[1] - py) * m_lat
         dx = bx - ax
         dy = by - ay
         seg_len_sq = dx * dx + dy * dy
@@ -5609,6 +5668,67 @@ class ArcGISHubPlugin(DataPlugin):
         the layer's projection), as opposed to an attribute someone
         typed in?"""
         return bool(cls._SHAPE_AREA_FIELD_RE.match((name or "").strip()))
+
+    # Shape__Length, Shape_Length, SHAPE.LEN, Shape.STLength()
+    _SHAPE_LENGTH_FIELD_RE = re.compile(
+        r"^(shape[._]*(st)?_?len(gth)?(\(\))?|st_?length\(shape\))$",
+        re.IGNORECASE,
+    )
+
+    @classmethod
+    def _mercator_measure_caveat(
+        cls, field_names: Any, meta: Any
+    ) -> Optional[Dict[str, Any]]:
+        """The caveat for a result that carries a layer's own
+        Shape__Area / Shape__Length when the layer is in Web Mercator.
+
+        Only coverage_by_polygon corrects those figures. Anywhere else
+        (a query_data row, an aggregate_by_polygon sum) they were
+        returned as stored, about 4.3 times the true area at Anchorage,
+        with nothing to say so. ``meta`` is the layer's metadata; the
+        latitude used is the middle of its extent.
+        """
+        names = [n for n in field_names or [] if isinstance(n, str)]
+        areas = [n for n in names if cls._is_shape_area_field(n)]
+        lengths = [n for n in names if cls._SHAPE_LENGTH_FIELD_RE.match(n)]
+        if not areas and not lengths:
+            return None
+        if cls._layer_wkid(meta) not in cls._WEB_MERCATOR_WKIDS:
+            return None
+        extent = (meta or {}).get("extent") or {}
+        try:
+            y = (float(extent["ymin"]) + float(extent["ymax"])) / 2.0
+        except (KeyError, TypeError, ValueError):
+            return None
+        lat = math.degrees(2.0 * math.atan(math.exp(y / 6378137.0))) - 90.0
+        k = math.cos(math.radians(lat))
+        if not 0.05 < k <= 1.0:
+            return None
+        parts = []
+        if areas:
+            parts.append(
+                f"`{areas[0]}` is about {1 / (k * k):.2f} times the true "
+                f"area in square metres (multiply it by {k * k:.3f})"
+            )
+        if lengths:
+            parts.append(
+                f"`{lengths[0]}` is about {1 / k:.2f} times the true "
+                f"length in metres (multiply it by {k:.3f})"
+            )
+        return {
+            "code": "web_mercator_measure",
+            "message": (
+                "This layer's own shape measurements are in Web "
+                "Mercator, which stretches distances away from the "
+                f"equator. Near latitude {lat:.1f}, the middle of the "
+                "layer, " + " and ".join(parts) + ". Do not report the "
+                "stored figure as square metres, square feet, acres or "
+                "metres. For an exact area use an acres / square-feet "
+                "attribute of the layer if it has one, or "
+                "coverage_by_polygon, which corrects each feature at "
+                "its own latitude."
+            ),
+        }
 
     @classmethod
     def _layer_wkid(cls, meta: Dict[str, Any]) -> Optional[int]:
@@ -6928,12 +7048,13 @@ class ArcGISHubPlugin(DataPlugin):
                 p["_area"] = self._geometry_area(p["geometry"])
 
         first_only = overlap_policy == "first_match"
-        m_per_deg = self._M_PER_DEG_LAT
         buckets: Dict[Any, Dict[str, Any]] = defaultdict(
             lambda: {"count": 0, "sums": {f: 0.0 for f in sum_fields}}
         )
         unmatched_count = 0
         multi_bucket_count = 0
+        hidden_overlap_count = 0
+        null_sum_counts: Dict[str, int] = {f: 0 for f in sum_fields}
         for i, (point, props) in enumerate(source_points):
             self._check_budget(i, 50)
             px, py = point
@@ -6941,12 +7062,12 @@ class ArcGISHubPlugin(DataPlugin):
             # scaling _point_to_geometry_distance_m uses, so the prefilter
             # is a safe superset (never excludes a true match).
             if buffer_m > 0:
-                lat_scale = math.cos(math.radians(py))
-                pad_lat = buffer_m / m_per_deg
+                # 1% wider than the buffer, so the prefilter stays a
+                # superset whatever the latitude.
+                m_lat, m_lon = self._metres_per_degree(py)
+                pad_lat = 1.01 * buffer_m / m_lat
                 pad_lon = (
-                    buffer_m / (m_per_deg * lat_scale)
-                    if lat_scale > 1e-9
-                    else 360.0
+                    1.01 * buffer_m / m_lon if m_lon > 1.0 else 360.0
                 )
             else:
                 pad_lat = pad_lon = 0.0
@@ -6965,8 +7086,19 @@ class ArcGISHubPlugin(DataPlugin):
                 else:
                     hit = self._geometry_contains_point(p["geometry"], point)
                 if hit:
+                    if first_only and matches:
+                        # Already counted for the first polygon. Keep
+                        # looking only to learn whether another GROUP
+                        # holds this feature too: stacked polygons
+                        # (attendance areas of three school levels,
+                        # overlay districts) then undercount every
+                        # group but the first, and nothing said so.
+                        if p["group"] != matches[0]["group"]:
+                            hidden_overlap_count += 1
+                            break
+                        continue
                     matches.append(p)
-                    if first_only:
+                    if first_only and buffer_m > 0:
                         break
             if not matches:
                 unmatched_count += 1
@@ -6983,14 +7115,14 @@ class ArcGISHubPlugin(DataPlugin):
                 b["count"] += 1
                 for fld in sum_fields:
                     v = props.get(fld)
-                    if v is None:
-                        continue
                     try:
                         num = float(v)
                     except (TypeError, ValueError):
-                        continue
+                        num = math.nan
                     if math.isfinite(num):
                         b["sums"][fld] += num
+                    elif group == groups[0]:
+                        null_sum_counts[fld] += 1
 
         # Format: sorted by count desc for readability.
         bucket_list = sorted(
@@ -6998,6 +7130,44 @@ class ArcGISHubPlugin(DataPlugin):
             key=lambda kv: kv[1]["count"],
             reverse=True,
         )
+
+        extra_agg_caveats: List[Dict[str, Any]] = []
+        if hidden_overlap_count:
+            extra_agg_caveats.append(
+                {
+                    "code": "overlapping_polygons_first_match",
+                    "count": hidden_overlap_count,
+                    "message": (
+                        f"{hidden_overlap_count:,} source feature(s) lie "
+                        f"inside polygons of more than one group. With "
+                        f"overlap_policy=first_match each was counted "
+                        f"for ONE group only (the first the server "
+                        f"listed), so the other groups are short by up "
+                        f"to that many. If these polygons are meant to "
+                        f"overlap (stacked attendance areas, overlay "
+                        f"districts), repeat with "
+                        f"overlap_policy='all_matches'."
+                    ),
+                }
+            )
+        for fld, missing in null_sum_counts.items():
+            if missing:
+                extra_agg_caveats.append(
+                    {
+                        "code": "sum_values_missing",
+                        "count": missing,
+                        "message": (
+                            f"`{fld}` was NULL or not a number on "
+                            f"{missing:,} matched source feature(s); "
+                            f"they add nothing to its sums, so a sum "
+                            f"here can be short, and a 0 can mean 'no "
+                            f"values' rather than zero."
+                        ),
+                    }
+                )
+        measure = self._mercator_measure_caveat(sum_fields, source_meta)
+        if measure:
+            extra_agg_caveats.append(measure)
 
         city = self.plugin_config.city_name
         buffer_label = (
@@ -7082,6 +7252,7 @@ class ArcGISHubPlugin(DataPlugin):
                 no_geometry_count=no_geometry_count,
                 source_geom_type=source_geom_type,
             )
+            agg_caveats.extend(extra_agg_caveats)
             for caveat in agg_caveats:
                 lines += ["", f"_{caveat['message']}_"]
             return "\n".join(lines), {
@@ -7128,6 +7299,7 @@ class ArcGISHubPlugin(DataPlugin):
             no_geometry_count=no_geometry_count,
             source_geom_type=source_geom_type,
         )
+        agg_caveats.extend(extra_agg_caveats)
         # The italic notes and the structured caveats are rendered from the
         # same list, so the two can never disagree about what qualified a
         # result.
@@ -7716,15 +7888,43 @@ class ArcGISHubPlugin(DataPlugin):
             f"**In band:** {len(matched):,}  |  "
             f"**Out of band:** {len(scored) - len(matched):,}",
             "",
-            f"**{len(matched):,} of {len(scored):,} targets fall in the "
-            f"band ({band}).**",
+        ]
+        if truncated:
+            # Said first and in bold: the count below is for the
+            # targets that were measured, not for the filter. It used
+            # to read "N of 800 targets fall in the band" with the cap
+            # mentioned in the last italic line.
+            lines += [
+                f"**PARTIAL: more than {max_targets:,} targets match the "
+                f"filter and only the first {len(scored):,} the server "
+                f"returned were measured (the cap), in no particular "
+                f"order. The figures below describe those, NOT the "
+                f"whole filter. Narrow target_where (by area, district "
+                f"or another attribute) and add the parts up.**",
+                "",
+            ]
+        if overlay_truncated:
+            lines += [
+                "**PARTIAL OVERLAY: not every overlay feature was read "
+                "for some targets, so their coverage is too LOW and "
+                "the in-band count is unreliable. Narrow "
+                "target_where.**",
+                "",
+            ]
+        lines += [
+            f"**{len(matched):,} of {len(scored):,} "
+            + ("measured " if truncated else "")
+            + f"targets fall in the band ({band}).**",
             "",
         ]
 
         if matched:
             shown = matched[: self.COVERAGE_TABLE_ROWS]
             corrected = shown[0].get("area_sqft") is not None
-            unit = "sqft" if corrected else "Web-Mercator m2"
+            # Uncorrected figures are whatever the layer stores: an
+            # attribute's own units, or a projection that is not Web
+            # Mercator. The header used to call them all Web-Mercator m2.
+            unit = "sqft" if corrected else "as stored, uncorrected"
             lines.append(
                 f"| {target_id_field} | Coverage % | Covered ({unit}) | "
                 f"Target ({unit}) |"
@@ -7744,7 +7944,11 @@ class ArcGISHubPlugin(DataPlugin):
                 lines.append(
                     f"_Showing the {len(shown)} lowest-coverage of "
                     f"{len(matched):,} in-band targets (sorted ascending). "
-                    f"The headline count above is exact._"
+                    + (
+                        "The count above covers only the targets measured._"
+                        if truncated
+                        else "The headline count above is exact._"
+                    )
                 )
 
         # Caveats. Structured objects rather than prose strings: the
@@ -7959,8 +8163,12 @@ class ArcGISHubPlugin(DataPlugin):
                     "code": "target_cap_reached",
                     "limit": max_targets,
                     "message": (
-                        f"Hit the {max_targets:,}-target cap. Narrow "
-                        f"target_where for a complete picture."
+                        f"Hit the {max_targets:,}-target cap: more "
+                        f"targets match the filter than were measured, "
+                        f"and which ones were measured is arbitrary. "
+                        f"in_band and the rows describe the measured "
+                        f"targets only. Narrow target_where and add the "
+                        f"parts up for a complete count."
                     ),
                 }
             )
@@ -7988,6 +8196,7 @@ class ArcGISHubPlugin(DataPlugin):
                 "skipped": skipped,
                 "distinct_target_ids": distinct_ids,
                 "areas_corrected_to_sqft": _areas_corrected,
+                "truncated": bool(truncated or overlay_truncated),
             },
             # EVERY in-band target, not just the COVERAGE_TABLE_ROWS shown
             # in the table. Truncating the machine-readable channel would
@@ -8331,6 +8540,10 @@ class ArcGISHubPlugin(DataPlugin):
         domains = quick.get("coded_domains") or {}
 
         groups: List[Dict[str, Any]] = []
+        timed_fields = self._timed_date_fields(
+            [f.get("attributes") or {} for f in data.get("features") or []],
+            {f for f in fields if f in date_fields},
+        )
         for feat in data.get("features") or []:
             attrs = feat.get("attributes") or {}
             # Servers differ on the case of the statistic's name.
@@ -8348,7 +8561,9 @@ class ArcGISHubPlugin(DataPlugin):
                 if v is None:
                     continue
                 if f in date_fields:
-                    labels[f] = self._ms_to_iso_smart(v)
+                    labels[f] = self._ms_to_iso_smart(
+                        v, keep_time=f in timed_fields
+                    )
                 elif v in (domains.get(f) or {}):
                     labels[f] = domains[f][v]
             row: Dict[str, Any] = {"values": values, "count": count}
@@ -8507,6 +8722,15 @@ class ArcGISHubPlugin(DataPlugin):
         if like:
             safe_like = like.replace("'", "''")
             like_clause = f"{field} LIKE '%{safe_like}%'"
+            if "%" in like or "_" in like:
+                # In LIKE these are wildcards: like='R_2' also matched
+                # R-2 and R12 while the answer said "containing 'R_2'".
+                escaped = (
+                    safe_like.replace("!", "!!")
+                    .replace("%", "!%")
+                    .replace("_", "!_")
+                )
+                like_clause = f"{field} LIKE '%{escaped}%' ESCAPE '!'"
             where = (
                 f"({where}) AND ({like_clause})"
                 if where != "1=1"
@@ -8629,10 +8853,12 @@ class ArcGISHubPlugin(DataPlugin):
             # A date is stored as milliseconds since 1970. Printed bare
             # (1714521600000) nobody reads it as a date, and pasted into
             # a WHERE as told it matches nothing.
+            timed = self._has_time_of_day(values)
             example = self._ms_to_iso_smart(values[0])
             day = str(example)[:10]
             for v in values:
-                lines.append(f"- {self._ms_to_iso_smart(v)}  (stored as `{v}`)")
+                shown = self._ms_to_iso_smart(v, keep_time=timed)
+                lines.append(f"- {shown}  (stored as `{v}`)")
             lines += [
                 "",
                 "---",
@@ -10347,6 +10573,15 @@ class ArcGISHubPlugin(DataPlugin):
                         "description": (
                             "Whether *_sqft could be computed; false means "
                             "only the raw projected areas are available."
+                        ),
+                    },
+                    "truncated": {
+                        "type": "boolean",
+                        "description": (
+                            "True when a cap was hit (see the "
+                            "target_cap_reached / overlay_cap_reached "
+                            "caveats): the counts then describe the "
+                            "targets measured, not the whole filter."
                         ),
                     },
                 },
@@ -12440,6 +12675,25 @@ class ArcGISHubPlugin(DataPlugin):
                 )
                 if not records:
                     text += self._no_data_hint(where)
+                shape_fields = {
+                    k
+                    for r in records
+                    for k in r
+                    if self._is_shape_area_field(k)
+                    or self._SHAPE_LENGTH_FIELD_RE.match(k)
+                }
+                if shape_fields:
+                    try:
+                        text = self._add_caveat(
+                            text,
+                            structured,
+                            self._mercator_measure_caveat(
+                                sorted(shape_fields),
+                                await self._get_meta_json(service_url),
+                            ),
+                        )
+                    except Exception:
+                        pass
                 text = self._add_caveats(
                     text,
                     structured,

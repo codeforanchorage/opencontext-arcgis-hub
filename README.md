@@ -112,6 +112,30 @@ not format-clean.
 
 ## Releases
 
+**1.8.0** -- accuracy, from a review of the analytics:
+
+- **Datetimes at 00:00:00 UTC keep their time** when the column holds
+  times of day. 3 PM in Alaska is midnight UTC, and printed as a bare
+  date it read as the next day. A column whose values are all at
+  midnight UTC is still shown as dates.
+- **`Shape__Area` / `Shape__Length` outside `coverage_by_polygon`** (a
+  `query_data` row, an `aggregate_by_polygon` sum) carry a
+  `web_mercator_measure` caveat with the factor at the layer's
+  latitude: the stored area is about 4.3 times true square metres at
+  Anchorage and was returned without a word.
+- **`coverage_by_polygon` at its target cap** leads with PARTIAL, says
+  "measured targets", and sets `summary.truncated`. The headline used
+  to read as a complete count. Uncorrected areas are labelled "as
+  stored", not "Web-Mercator m2".
+- **`aggregate_by_polygon` with `first_match` on overlapping polygons**
+  (stacked attendance areas, overlay districts) says how many features
+  lie in more than one group (`overlapping_polygons_first_match`); NULL
+  sum values are counted (`sum_values_missing`).
+- **`get_distinct_values` `like`** treats `%` and `_` as the characters:
+  `like='R_2'` no longer matches `R-2` and `R12`.
+- **Buffered matching** uses ellipsoidal metres per degree; a half-mile
+  buffer was about 3 m short at 61 N.
+
 **1.7.1** -- from a review of 1.7.0 the same day:
 
 - The nearest-first rows of `spatial_query_point` were called both "not

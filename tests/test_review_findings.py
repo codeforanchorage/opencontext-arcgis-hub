@@ -12,7 +12,6 @@
   the globe at the antimeridian.
 """
 
-import math
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
@@ -410,7 +409,8 @@ class TestAntimeridian:
     def test_distance_away_from_the_line_is_unchanged(self):
         box = _box(-150.0, 61.0, -149.0, 62.0)
         m = ExamplePlugin._point_to_geometry_distance_m(box, (-150.1, 61.5))
-        expected = 0.1 * 111195.0 * math.cos(math.radians(61.5))
+        # A tenth of a degree of longitude on the ellipsoid at 61.5 N.
+        expected = 0.1 * ExamplePlugin._metres_per_degree(61.5)[1]
         assert m == pytest.approx(expected, rel=1e-6)
 
     def test_prefilter_admits_a_point_across_the_line(self):

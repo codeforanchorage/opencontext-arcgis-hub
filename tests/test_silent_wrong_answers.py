@@ -905,3 +905,73 @@ class TestCoverageAcrossProjections:
         assert "mixed_projections" in codes
         # ...and nothing alongside it claims the percentage is sound.
         assert "area_units_corrected" not in codes
+
+
+# ── first_match on polygons that overlap; NULL sum values (2026-12-14) ─
+
+# Two attendance areas of different school levels over the same ground.
+STACKED = [
+    {"group": "Elementary", "geometry": _square(0.000, 0.0)},
+    {"group": "Middle", "geometry": _square(0.000, 0.0)},
+]
+INSIDE_BOTH = _pt(0.0005, 0.0005, POP=40)
+
+
+class TestFirstMatchOnOverlappingPolygons:
+    @pytest.mark.asyncio
+    async def test_the_hidden_overlap_is_said(self, plugin):
+        text, s = await _run(plugin, STACKED, [INSIDE_BOTH], _args())
+        _validate(ExamplePlugin.AGGREGATE_OUTPUT_SCHEMA, s)
+        # Still counted once, for the first group listed...
+        assert [r["group"] for r in s["rows"]] == ["Elementary"]
+        # ...and now the answer says another group holds it too.
+        codes = {c["code"]: c for c in s["caveats"]}
+        assert codes["overlapping_polygons_first_match"]["count"] == 1
+        assert "overlap_policy='all_matches'" in text
+
+    @pytest.mark.asyncio
+    async def test_all_matches_counts_it_for_both(self, plugin):
+        _, s = await _run(
+            plugin, STACKED, [INSIDE_BOTH],
+            _args(overlap_policy="all_matches"),
+        )
+        assert {r["group"] for r in s["rows"]} == {"Elementary", "Middle"}
+        assert "overlapping_polygons_first_match" not in [
+            c["code"] for c in s["caveats"]
+        ]
+
+    @pytest.mark.asyncio
+    async def test_two_polygons_of_one_group_are_not_an_overlap(self, plugin):
+        same = [
+            {"group": "Elementary", "geometry": _square(0.000, 0.0)},
+            {"group": "Elementary", "geometry": _square(0.000, 0.0)},
+        ]
+        _, s = await _run(plugin, same, [INSIDE_BOTH], _args())
+        assert s["rows"][0]["count"] == 1
+        assert "overlapping_polygons_first_match" not in [
+            c["code"] for c in s["caveats"]
+        ]
+
+    @pytest.mark.asyncio
+    async def test_tiling_polygons_say_nothing(self, plugin):
+        _, s = await _run(plugin, PARKS, [IN_B], _args())
+        assert "overlapping_polygons_first_match" not in [
+            c["code"] for c in s["caveats"]
+        ]
+
+
+class TestMissingSumValues:
+    @pytest.mark.asyncio
+    async def test_a_null_value_is_counted_as_missing(self, plugin):
+        blank = _pt(0.0035, 0.0006, POP=None)
+        text, s = await _run(plugin, PARKS, [IN_B, blank], _args())
+        row = s["rows"][0]
+        assert row["count"] == 2 and row["sums"]["POP"] == 500
+        codes = {c["code"]: c for c in s["caveats"]}
+        assert codes["sum_values_missing"]["count"] == 1
+        assert "`POP` was NULL" in text
+
+    @pytest.mark.asyncio
+    async def test_complete_values_say_nothing(self, plugin):
+        _, s = await _run(plugin, PARKS, [IN_B], _args())
+        assert "sum_values_missing" not in [c["code"] for c in s["caveats"]]
