@@ -1128,8 +1128,14 @@ class ArcGISHubPlugin(DataPlugin):
         coverage_pct: Optional[float] = None,
         auto_expanded_from: Optional[int] = None,
         limit_reached: bool = False,
+        truncated_note: Optional[str] = None,
     ) -> Tuple[str, Dict[str, Any]]:
         """Render a record set, and return its structured twin.
+
+        ``truncated_note`` replaces the usual "these are a SAMPLE,
+        repeat with limit=N" wording when the rows are a cut page of a
+        known total but NOT a sample (the nearest few of the features
+        within a distance).
 
         Returns (text, structured) where structured conforms to
         QUERY_RESULT_OUTPUT_SCHEMA. Shared by query_data,
@@ -1245,7 +1251,8 @@ class ArcGISHubPlugin(DataPlugin):
                     "code": "result_truncated",
                     "count": total_count,
                     "limit": limit,
-                    "message": (
+                    "message": truncated_note
+                    or (
                         f"Returned {len(records)} of {total_count:,} "
                         f"matching records (limit={limit}). The listed "
                         f"records are a SAMPLE -- do not generalize "
@@ -1256,7 +1263,9 @@ class ArcGISHubPlugin(DataPlugin):
                 }
             )
             provenance.append(
-                f"**TRUNCATED:** returned {len(records)} of "
+                f"**TRUNCATED:** {truncated_note}"
+                if truncated_note
+                else f"**TRUNCATED:** returned {len(records)} of "
                 f"{total_count:,} matching records (limit={limit}). "
                 f"The records below are a SAMPLE -- do not generalize "
                 f"counts or percentages from them. Use the TOTAL COUNT "
@@ -2195,6 +2204,7 @@ class ArcGISHubPlugin(DataPlugin):
             elif len(measured) > limit:
                 info["total_count"] = len(measured)
             info["distance_field"] = key
+            info["measured"] = len(measured)
         out: List[Dict[str, Any]] = []
         for _, _, _, f, metres in measured[:limit]:
             row = dict(f.get("attributes") or {})
@@ -2239,10 +2249,10 @@ class ArcGISHubPlugin(DataPlugin):
 
         def xy(pos: Any) -> Optional[Tuple[float, float]]:
             try:
-                return (
-                    (float(pos[0]) - lon) * m_lon,
-                    (float(pos[1]) - lat) * m_lat,
-                )
+                # The short way round: 179.999 to -179.999 is 0.002
+                # degrees, not 359.998.
+                d_lon = (float(pos[0]) - lon + 180.0) % 360.0 - 180.0
+                return (d_lon * m_lon, (float(pos[1]) - lat) * m_lat)
             except (TypeError, ValueError, IndexError):
                 return None
 
@@ -10861,8 +10871,9 @@ class ArcGISHubPlugin(DataPlugin):
                             "description": (
                                 "Max results from EACH of the two "
                                 "sources (default 8): up to this many "
-                                "data layers, listed first, and up to "
-                                "this many gallery viewers after them."
+                                "data layers, listed first (a few more "
+                                "when related layers are added), and up "
+                                "to this many gallery viewers after them."
                             ),
                             "default": 8,
                         },
@@ -12096,8 +12107,8 @@ class ArcGISHubPlugin(DataPlugin):
             try:
                 found = await self._search_org_layers(
                     "",
-                    self.LAYER_TYPES,
-                    10,
+                    self.LAYER_TYPES + self.DATA_TYPES,
+                    25,
                     raw_clause='title:"' + ref + '"',
                 )
             except Exception as exc:
@@ -12135,8 +12146,8 @@ class ArcGISHubPlugin(DataPlugin):
                 + (
                     f"Items with a title like it: {listing}. Pass the id."
                     if listing
-                    else "No item has that title either: find the id "
-                    "with find_gis_content(topic=...)."
+                    else "No layer or data item has that title either: "
+                    "find the id with find_gis_content(topic=...)."
                 )
             )
         return out, caveats
@@ -12511,6 +12522,24 @@ class ArcGISHubPlugin(DataPlugin):
                     # only when the page was cut at `limit`.
                     # layer_meta is best-effort; raw rendering falls
                     # through on any failure.
+                    nearest_note = None
+                    in_range = overflow.get("total_count")
+                    if (
+                        near is not None
+                        and isinstance(in_range, int)
+                        and not overflow.get("nearest_not_guaranteed")
+                    ):
+                        # Not a sample: the rows are the closest ones.
+                        nearest_note = (
+                            f"returned the {len(records)} NEAREST of the "
+                            f"{in_range:,} features within {near:g} "
+                            f"{near_units} (limit={limit}). These are "
+                            f"the closest ones, not a sample; the rest "
+                            f"are farther away. total_count is how many "
+                            f"are within the distance. For more of them "
+                            f"raise `limit` (at most 50) or narrow the "
+                            f"distance."
+                        )
                     text, structured = self._format_query_results(
                         records,
                         limit,
@@ -12522,6 +12551,7 @@ class ArcGISHubPlugin(DataPlugin):
                         limit_reached=bool(
                             overflow.get("limit_reached")
                         ),
+                        truncated_note=nearest_note,
                     )
                     structured["query"].update(
                         {
@@ -12546,24 +12576,10 @@ class ArcGISHubPlugin(DataPlugin):
                                 f"point is inside it), measured on "
                                 f"shapes simplified to about a metre."
                                 + (
-                                    f" The {len(records)} listed are "
-                                    f"the nearest of the "
-                                    f"{overflow['total_count']} within "
-                                    f"the distance, not a sample."
-                                    if records
-                                    and isinstance(
-                                        overflow.get("total_count"), int
-                                    )
-                                    and not overflow.get(
-                                        "nearest_not_guaranteed"
-                                    )
-                                    else ""
-                                )
-                                + (
-                                    f" More than "
-                                    f"{self.NEAR_FETCH_LIMIT} features "
-                                    f"are within that distance and only "
-                                    f"that many were measured, so a "
+                                    f" More features are within that "
+                                    f"distance than the "
+                                    f"{overflow.get('measured')} that "
+                                    f"were read and measured, so a "
                                     f"nearer one may be missing: narrow "
                                     f"the distance or add a `where`."
                                     if overflow.get(

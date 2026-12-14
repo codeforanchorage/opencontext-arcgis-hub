@@ -677,3 +677,65 @@ class TestRelatedAndTitleWordLayers:
         assert "title_word_layers" not in [
             c["code"] for c in structured["caveats"]
         ]
+
+
+# ── Found reviewing 1.7.0 the same day ────────────────────────────────
+
+
+class TestNearestFirstIsNotCalledASample:
+    def _wire(self, plugin, n, count=None):
+        lon, lat = -149.9, 61.2
+        features = [
+            {"attributes": {"NAME": str(i)},
+             "geometry": {"x": lon, "y": lat + 0.0001 * (i + 1)}}
+            for i in range(n)
+        ]
+        item = {"id": ITEM, "type": "Feature Service", "url": LAYER_URL}
+        plugin.get_dataset = AsyncMock(return_value=item)
+        plugin._get_meta_json = AsyncMock(
+            return_value={"geometryType": "esriGeometryPoint", "fields": []}
+        )
+
+        async def send(method, url, params=None, data=None, **kw):
+            if (params or data or {}).get("returnCountOnly"):
+                return _resp({"count": count})
+            return _resp({"features": features})
+
+        plugin._send = AsyncMock(side_effect=send)
+        plugin._layer_notes = AsyncMock(return_value=[])
+        return {"item_id": ITEM, "lon": lon, "lat": lat,
+                "distance": 500, "units": "feet"}
+
+    @pytest.mark.asyncio
+    async def test_the_nearest_one_of_thirty(self, plugin):
+        args = self._wire(plugin, 30)
+        result = await plugin.execute_tool(
+            "spatial_query_point", {**args, "limit": 1}
+        )
+        assert result.success, result.error_message
+        text = result.content[0]["text"]
+        assert "returned the 1 NEAREST of the 30 features" in text
+        assert "SAMPLE" not in text
+        assert "repeat this call" not in text
+        s = result.structured_content
+        _valid(ExamplePlugin.QUERY_RESULT_OUTPUT_SCHEMA, s)
+        assert s["summary"]["total_count"] == 30
+        (cut,) = [c for c in s["caveats"] if c["code"] == "result_truncated"]
+        assert "not a sample" in cut["message"]
+        assert s["rows"][0]["NAME"] == "0"
+
+    @pytest.mark.asyncio
+    async def test_a_page_the_server_cut_says_what_was_measured(self, plugin):
+        args = self._wire(plugin, plugin.NEAR_FETCH_LIMIT, count=900)
+        result = await plugin.execute_tool(
+            "spatial_query_point", {**args, "limit": 5}
+        )
+        text = result.content[0]["text"]
+        assert f"than the {plugin.NEAR_FETCH_LIMIT} that were read" in text
+        # Here the rows ARE a sample of the 900: the usual warning stays.
+        assert "SAMPLE" in text
+
+    def test_distance_across_the_antimeridian(self, plugin):
+        d = plugin._point_to_esri_geometry_m
+        across = d(179.999, 52.0, {"x": -179.999, "y": 52.0})
+        assert 130 < across < 145

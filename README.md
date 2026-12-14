@@ -112,6 +112,15 @@ not format-clean.
 
 ## Releases
 
+**1.7.1** -- from a review of 1.7.0 the same day:
+
+- The nearest-first rows of `spatial_query_point` were called both "not
+  a sample" and "a SAMPLE, repeat with limit=N". A cut page of nearest
+  rows now says only that it is the N nearest of M; when the server cut
+  what was read, the note gives the number actually measured.
+- Distance across the antimeridian takes the short way round.
+- The title lookup for an item id covers data items as well as layers.
+
 **1.7.0** -- six changes from the same week of logs:
 
 - **`spatial_query_point` with a distance returns the nearest first**,
