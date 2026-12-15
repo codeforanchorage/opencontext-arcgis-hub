@@ -112,6 +112,23 @@ not format-clean.
 
 ## Releases
 
+**1.10.0** -- a shorter `tools/list`:
+
+- **Output schemas are sent in a short form.** Every client downloads
+  every tool's schemas at the start of every session, and output
+  schemas were 58% of that. `get_tools` now passes each one through
+  `_advertised_output_schema`: `caveats` names only `code` and
+  `message`, `query` (an echo of the arguments) is a plain object, and
+  `"minimum": 0` is dropped. Each change only loosens the schema, so
+  results are unchanged and still conform; the full schemas in
+  `TOOL_OUTPUT_SCHEMAS` remain what the tests hold results to, and the
+  tests now check every result against both forms.
+- Six descriptions that are sent on three or four tools each are
+  worded more briefly.
+- Anchorage's listing went from 82.8 KB to 64.3 KB. Names,
+  descriptions and input schemas are untouched. A test sets a size
+  budget so the listing does not grow back unnoticed.
+
 **1.9.0** -- a faster `coverage_by_polygon`, and one placement fix:
 
 - **Overlay queries overlap.** `coverage_by_polygon` sent one query per

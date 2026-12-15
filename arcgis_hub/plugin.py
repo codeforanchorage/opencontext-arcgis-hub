@@ -10175,29 +10175,26 @@ class ArcGISHubPlugin(DataPlugin):
                         "type": ["integer", "null"],
                         "minimum": 0,
                         "description": (
-                            "Records matching the query -- the "
-                            "answer to 'how many?'. The spatial tools "
-                            "report it only when the result was cut "
-                            "at `limit`; null there with `truncated` "
-                            "false means `returned` is the whole set."
+                            "Records matching the query: the answer "
+                            "to 'how many?'. The spatial tools give "
+                            "it only when cut at `limit`; null with "
+                            "`truncated` false means `returned` is "
+                            "the whole set."
                         ),
                     },
                     "truncated": {
                         "type": "boolean",
                         "description": (
                             "True when more records match than were "
-                            "returned (total_count exceeds returned, or "
-                            "a limit_reached caveat when the total is "
-                            "unknown), so `rows` is a sample and must "
-                            "not be used for counts or percentages."
+                            "returned: `rows` is then a sample, not "
+                            "for counts or percentages."
                         ),
                     },
                     "complete": {
                         "type": "boolean",
                         "description": (
                             "True when `rows` holds EVERY matching "
-                            "record (returned == total_count): no "
-                            "paging or follow-up call is needed."
+                            "record."
                         ),
                     },
                 },
@@ -10205,12 +10202,10 @@ class ArcGISHubPlugin(DataPlugin):
             "rows": {
                 "type": "array",
                 "description": (
-                    "Raw field values in the layer's own types: dates "
-                    "are epoch milliseconds and coded fields carry their "
-                    "stored codes, NOT the decoded labels the prose "
-                    "shows. Use `coded_domains` to decode. Any geometry "
-                    "is under `__geometry__` as full GeoJSON -- not the "
-                    "character-clipped form the text renders."
+                    "Raw stored values: dates are epoch milliseconds "
+                    "and coded fields are codes, NOT labels (decode "
+                    "with `coded_domains`). Geometry is under "
+                    "`__geometry__` as GeoJSON."
                 ),
                 "items": {"type": "object"},
             },
@@ -10745,11 +10740,10 @@ class ArcGISHubPlugin(DataPlugin):
             "queryable": {
                 "type": "boolean",
                 "description": (
-                    "True for Feature/Map Services, Feature Layers and "
-                    "Tables -- the items query_data, get_layer_schema "
-                    "and the spatial_* tools accept. False for web "
-                    "maps, apps, dashboards and downloadable files, "
-                    "which must not be passed to query_data."
+                    "True for services, layers and tables, which the "
+                    "query tools accept. False for web maps, apps, "
+                    "dashboards and files: do not pass those to "
+                    "query_data."
                 ),
             },
             "snippet": {"type": ["string", "null"]},
@@ -10769,10 +10763,9 @@ class ArcGISHubPlugin(DataPlugin):
                 "type": "string",
                 "enum": ["gallery", "layers", "field_match"],
                 "description": (
-                    "find_gis_content only: which search found it -- "
-                    "the curated public gallery, the org's layers, or "
-                    "(when neither matched the topic) a field name on "
-                    "one of the most-viewed layers."
+                    "find_gis_content only: which search found it "
+                    "(the gallery, the org's layers, or a field name "
+                    "on a most-viewed layer)."
                 ),
             },
             "matching_fields": {
@@ -11045,6 +11038,65 @@ class ArcGISHubPlugin(DataPlugin):
         "find_features_spanning_classifications": SPANNING_OUTPUT_SCHEMA,
     }
 
+    # What tools/list sends for `caveats`, in place of _CAVEATS_SCHEMA.
+    # See _advertised_output_schema.
+    _CAVEATS_ADVERTISED = {
+        "type": "array",
+        "description": "Qualifications on the result; branch on `code`.",
+        "items": {
+            "type": "object",
+            "required": ["code", "message"],
+            "properties": {
+                "code": {"type": "string"},
+                "message": {"type": "string"},
+            },
+        },
+    }
+
+    @classmethod
+    def _advertised_output_schema(
+        cls, schema: Optional[Dict[str, Any]]
+    ) -> Optional[Dict[str, Any]]:
+        """The output schema as tools/list sends it: looser and much
+        shorter than the one the results are held to.
+
+        Every client downloads every tool's schema at the start of
+        every session, and output schemas were 58% of that (48 KB of
+        83 KB on the Anchorage server). Three parts cost the most and
+        tell a client the least, so they are sent in short form:
+
+        - `caveats`: the same item schema on every tool. Only `code`
+          and `message` are named; `count`, `limit` and `candidates`
+          are still returned.
+        - `query`: an echo of the arguments. Sent as a plain object.
+        - `"minimum": 0` on counts.
+
+        Each change only LOOSENS the schema, so a result that conforms
+        to the full one conforms to this one. The full schemas
+        (TOOL_OUTPUT_SCHEMAS) remain what the tests hold results to.
+        """
+        if not isinstance(schema, dict):
+            return schema
+
+        def slim(node: Any) -> Any:
+            if isinstance(node, list):
+                return [slim(v) for v in node]
+            if not isinstance(node, dict):
+                return node
+            out = {k: slim(v) for k, v in node.items()}
+            if out.get("minimum") == 0 and "type" in out:
+                del out["minimum"]
+            return out
+
+        out = slim(schema)
+        props = out.get("properties")
+        if isinstance(props, dict):
+            if "caveats" in props:
+                props["caveats"] = copy.deepcopy(cls._CAVEATS_ADVERTISED)
+            if isinstance(props.get("query"), dict):
+                props["query"] = {"type": "object"}
+        return out
+
     COUNT_GROUP_FIELDS_MAX = 2
     COUNT_GROUPS_MAX = 500
 
@@ -11110,6 +11162,9 @@ class ArcGISHubPlugin(DataPlugin):
                 tool.title = self.TOOL_TITLES.get(tool.name)
             if tool.output_schema is None:
                 tool.output_schema = self.TOOL_OUTPUT_SCHEMAS.get(tool.name)
+            tool.output_schema = self._advertised_output_schema(
+                tool.output_schema
+            )
         return tools
 
     def _tool_definitions(self) -> List[ToolDefinition]:

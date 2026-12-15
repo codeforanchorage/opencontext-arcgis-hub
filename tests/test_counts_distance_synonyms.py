@@ -91,7 +91,9 @@ OWNERS = [
 class TestCountByField:
     def test_it_is_listed_with_a_schema_and_layer_index(self, plugin):
         tool = {t.name: t for t in plugin.get_tools()}["count_by_field"]
-        assert tool.output_schema == COUNT_SCHEMA
+        assert tool.output_schema == plugin._advertised_output_schema(
+            COUNT_SCHEMA
+        )
         assert "layer_index" in tool.input_schema["properties"]
         assert tool.input_schema["required"] == ["item_id", "group_by"]
 

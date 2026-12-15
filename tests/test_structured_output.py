@@ -47,6 +47,14 @@ def _validate(schema, instance):
     assert not errors, "\n".join(
         f"{list(e.absolute_path)}: {e.message}" for e in errors
     )
+    # tools/list sends a shorter, looser form of the schema (see
+    # _advertised_output_schema): that is what a client validates
+    # against, so every result checked here must conform to it too.
+    advertised = ExamplePlugin._advertised_output_schema(schema)
+    errors = list(Draft202012Validator(advertised).iter_errors(instance))
+    assert not errors, "advertised schema: " + "\n".join(
+        f"{list(e.absolute_path)}: {e.message}" for e in errors
+    )
 
 
 # ── the schemas themselves ────────────────────────────────────────────
