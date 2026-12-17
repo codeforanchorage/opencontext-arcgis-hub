@@ -4142,6 +4142,19 @@ class ArcGISHubPlugin(DataPlugin):
             item_types = self.LAYER_TYPES + self.DATA_TYPES
 
         results = await self._search_org_layers(query, item_types, limit)
+        # The same extra layers find_gis_content lists: those under a
+        # related term (centerlines -> streets) and, when few layers
+        # match every word, those with one of the words in the title.
+        # "street centerlines" here found only a planning boundary.
+        extra_caveats: List[Dict[str, Any]] = []
+        if layer_type != "data":
+            extras, extra_caveats = await self._extra_layers(
+                query,
+                limit,
+                results,
+                tuple(self._topic_alternatives(query)),
+            )
+            results = list(results) + extras
         structured = self._item_search_result(
             [self._item_record(i) for i in results],
             text=query,
@@ -4169,6 +4182,9 @@ class ArcGISHubPlugin(DataPlugin):
             f"## {city} Spatial Layers: '{query}' "
             f"({len(results)} results)\n\n"
         )
+        for caveat in extra_caveats:
+            text += f"> **ALSO LISTED:** {caveat['message']}\n\n"
+        structured["caveats"][:0] = extra_caveats
         text += self._format_layer_section(results, query)
         text += (
             "\n---\n"
@@ -5126,6 +5142,107 @@ class ArcGISHubPlugin(DataPlugin):
             )
         return lon_f, lat_f
 
+    @staticmethod
+    def _point_in_extent(
+        lon: float, lat: float, extent: Any
+    ) -> Optional[bool]:
+        """Is the WGS84 point inside a layer's extent? None when the
+        extent is missing or in a spatial reference other than WGS84 /
+        NAD83 geographic or Web Mercator."""
+        if not isinstance(extent, dict):
+            return None
+        try:
+            xmin, ymin = float(extent["xmin"]), float(extent["ymin"])
+            xmax, ymax = float(extent["xmax"]), float(extent["ymax"])
+        except (KeyError, TypeError, ValueError):
+            return None
+        sr = extent.get("spatialReference") or {}
+        wkid = sr.get("latestWkid") or sr.get("wkid")
+        if wkid in (4326, 4269):
+            x, y = lon, lat
+        elif wkid in (3857, 102100, 102113, 900913):
+            if abs(lat) >= 89.9:
+                return None
+            x = math.radians(lon) * 6378137.0
+            y = math.log(math.tan(math.pi / 4 + math.radians(lat) / 2)) * (
+                6378137.0
+            )
+        else:
+            return None
+        return xmin <= x <= xmax and ymin <= y <= ymax
+
+    # "UNIT_ID IS NULL": the field named before IS NULL (not IS NOT
+    # NULL, whose NOT sits between the two words).
+    _IS_NULL_RE = re.compile(
+        r"(?<![\w.'])([A-Za-z_][A-Za-z0-9_]*)\s+IS\s+NULL\b", re.I
+    )
+    # At most this many fields are checked in one WHERE.
+    BLANK_CHECK_FIELDS_MAX = 3
+
+    async def _blank_not_null_caveats(
+        self, service_url: str, where: str, quick_meta: Dict[str, Any]
+    ) -> List[Dict[str, Any]]:
+        """A ``blank_not_null`` caveat for each text field the WHERE
+        tests with IS NULL when records store it as '' instead.
+
+        Many hosted layers store an empty text value as '' rather than
+        NULL (MOA's address points: 431 NULL unit ids against ~100,000
+        blank ones), and IS NULL does not match ''. A caller who wrote
+        ``UNIT_ID IS NULL AND ...`` got "No records" and no reason. The
+        check counts the records the clause would match with IS NULL
+        replaced by = ''. Best-effort: one count per field, none when
+        the WHERE already tests = '' or negates a group with NOT (the
+        swap would then count the wrong records)."""
+        strings = {
+            n.upper(): n for n in (quick_meta.get("string_fields") or ())
+        }
+        if not strings or re.search(r"\bNOT\s*\(", where, re.I):
+            return []
+        names: List[str] = []
+        for m in self._IS_NULL_RE.finditer(where):
+            real = strings.get(m.group(1).upper())
+            if real and real not in names:
+                names.append(real)
+        names = [
+            n
+            for n in names
+            if not re.search(
+                rf"(?<![\w.]){re.escape(n)}\s*=\s*''", where, re.I
+            )
+        ][: self.BLANK_CHECK_FIELDS_MAX]
+        if not names:
+            return []
+
+        def swapped(name: str) -> str:
+            return re.sub(
+                rf"(?<![\w.']){re.escape(name)}\s+IS\s+NULL\b",
+                f"{name} = ''",
+                where,
+                flags=re.I,
+            )
+
+        counts = await asyncio.gather(
+            *(self._get_record_count(service_url, swapped(n)) for n in names)
+        )
+        out: List[Dict[str, Any]] = []
+        for name, count in zip(names, counts):
+            if not count:
+                continue
+            out.append(
+                {
+                    "code": "blank_not_null",
+                    "count": count,
+                    "message": (
+                        f"{count:,} record(s) store {name} as '' (an "
+                        f"empty string), which IS NULL does not match: "
+                        f"with {name} = '' in its place this WHERE "
+                        f"matches them. To include blank values write "
+                        f"({name} IS NULL OR {name} = '')."
+                    ),
+                }
+            )
+        return out
+
     async def _get_record_count(
         self, service_url: str, where: str
     ) -> Optional[int]:
@@ -5262,6 +5379,11 @@ class ArcGISHubPlugin(DataPlugin):
             if fname and mapping:
                 coded_domains[fname] = mapping
         field_names = {f.get("name") for f in fields if f.get("name")}
+        string_fields = {
+            f.get("name")
+            for f in fields
+            if f.get("name") and f.get("type") == "esriFieldTypeString"
+        }
         name_field = next(
             (
                 f
@@ -5289,6 +5411,8 @@ class ArcGISHubPlugin(DataPlugin):
             "geometry_type": data.get("geometryType"),
             "name_field": name_field,
             "field_names": field_names or None,
+            "string_fields": string_fields or None,
+            "extent": data.get("extent"),
             "last_edit_date": last_edit_date,
             "coverage_pct": coverage_pct,
         }
@@ -12776,6 +12900,13 @@ class ArcGISHubPlugin(DataPlugin):
                 )
                 if not records:
                     text += self._no_data_hint(where)
+                text = self._add_caveats(
+                    text,
+                    structured,
+                    await self._blank_not_null_caveats(
+                        service_url, validated_where, quick_meta
+                    ),
+                )
                 shape_fields = {
                     k
                     for r in records
@@ -12870,6 +13001,30 @@ class ArcGISHubPlugin(DataPlugin):
                         out_fields=arguments.get("out_fields"),
                         limit=limit,
                     )
+                    # An empty answer is where coverage matters: a layer
+                    # that stops short of the point says nothing about
+                    # what is there.
+                    inside = self._point_in_extent(
+                        float(arguments["lon"]),
+                        float(arguments["lat"]),
+                        layer_meta.get("extent"),
+                    )
+                    if inside is False:
+                        text = self._add_caveat(
+                            text,
+                            structured,
+                            {
+                                "code": "outside_coverage",
+                                "message": (
+                                    "The point is outside this layer's "
+                                    "extent: the layer has no data "
+                                    "there, so no result here does not "
+                                    "mean there is nothing at this "
+                                    "place. Look for another layer that "
+                                    "covers it."
+                                ),
+                            },
+                        )
                 else:
                     # total_count stays None when every match is in
                     # `records` (no "of N total" line for the ordinary
@@ -12902,7 +13057,13 @@ class ArcGISHubPlugin(DataPlugin):
                         date_fields=layer_meta.get("date_fields"),
                         coded_domains=layer_meta.get("coded_domains"),
                         last_edit_date=layer_meta.get("last_edit_date"),
-                        coverage_pct=layer_meta.get("coverage_pct"),
+                        # Features were found at this point, so the
+                        # layer covers it: how much of the whole region
+                        # the layer spans is beside the point (Park_Land
+                        # "covers ~42% of Anchorage" on a midtown park
+                        # search). The empty answer above says when the
+                        # point is outside the layer.
+                        coverage_pct=None,
                         limit_reached=bool(
                             overflow.get("limit_reached")
                         ),

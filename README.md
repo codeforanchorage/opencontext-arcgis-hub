@@ -112,6 +112,24 @@ not format-clean.
 
 ## Releases
 
+**1.11.0** -- three findings from two days of production logs:
+
+- **query_data says when IS NULL misses blank text.** Many hosted
+  layers store an empty text value as '' rather than NULL, and IS NULL
+  does not match ''. For each text field a WHERE tests with IS NULL,
+  the records it would match with `= ''` in its place are counted, and
+  a `blank_not_null` caveat gives the count and the clause to write
+  instead (`(F IS NULL OR F = '')`).
+- **search_spatial_layers lists the same extra layers as
+  find_gis_content**: those under a related term (a deployment's
+  `TOPIC_SYNONYMS`) and, when few layers match every word, those with
+  one of the words in their title, each with a `related_term_layers` /
+  `title_word_layers` caveat.
+- **spatial_query_point's coverage note follows the point.** A result
+  with features no longer carries `limited_coverage` (the layer covers
+  that point, whatever share of the region it spans); an empty result
+  for a point outside the layer's extent carries `outside_coverage`.
+
 **1.10.0** -- a shorter `tools/list`:
 
 - **Output schemas are sent in a short form.** Every client downloads
