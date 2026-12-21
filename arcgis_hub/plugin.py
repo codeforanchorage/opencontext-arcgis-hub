@@ -3635,14 +3635,26 @@ class ArcGISHubPlugin(DataPlugin):
         )
 
         extra_caveats: List[Dict[str, Any]] = []
+        inside_caveat: Optional[Dict[str, Any]] = None
         if gallery_results or layer_results:
             extras, extra_caveats = await self._extra_layers(
                 topic, limit, layer_results, tuple(also_topics)
             )
-            layer_results = list(layer_results) + extras
+            # Among the direct matches, the items that show the topic
+            # come before the ones the portal matched on text inside
+            # them. The related and title-word layers stay after both:
+            # a hidden match still has every word of the topic.
+            shown, hidden = self._split_by_topic(topic, layer_results)
+            layer_results = shown + hidden + extras
         gallery_results = self._without_repeats(
             gallery_results, layer_results
         )
+        if gallery_results or layer_results:
+            g_shown, g_hidden = self._split_by_topic(topic, gallery_results)
+            gallery_results = g_shown + g_hidden
+            inside_caveat = self._inside_match_caveat(
+                topic, len(shown) + len(g_shown), hidden + g_hidden
+            )
         city = self.plugin_config.city_name
         gallery_url = self.plugin_config.gallery_url
         # Data layers first, viewers after: the question is nearly
@@ -3747,6 +3759,8 @@ class ArcGISHubPlugin(DataPlugin):
                 text += f"> **NOT PUBLISHED:** {absent['message']}\n\n"
         for caveat in extra_caveats:
             text += f"> **ALSO LISTED:** {caveat['message']}\n\n"
+        if inside_caveat:
+            text += f"> **WEAKER MATCHES:** {inside_caveat['message']}\n\n"
         if layer_results:
             text += self._format_layer_section(layer_results, topic)
         if gallery_results:
@@ -3786,6 +3800,8 @@ class ArcGISHubPlugin(DataPlugin):
                     "message": relaxed_note,
                 },
             )
+        if inside_caveat:
+            structured["caveats"].insert(0, inside_caveat)
         structured["caveats"][0:0] = extra_caveats
         if absent:
             structured["caveats"].insert(0, absent)
@@ -3872,6 +3888,69 @@ class ArcGISHubPlugin(DataPlugin):
     # Whole-fallback time limit; past it the answer is the plain
     # "nothing found" one.
     FIELD_FALLBACK_TIMEOUT_S = 8.0
+
+    @classmethod
+    def _split_by_topic(
+        cls, topic: str, items: List[Dict[str, Any]]
+    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+        """``items`` as (those that show the topic, those that do not).
+
+        An item shows the topic when its title, tags or summary has one
+        of the topic's words. The portal also matches text a caller
+        never sees (a description, the name of a layer or a field):
+        "schools" returned a camping-restrictions layer and a 2016
+        land use plan among the school layers. Order is kept within
+        each half. A topic with no usable word puts every item in the
+        first half.
+        """
+        tokens = cls._field_topic_tokens(topic or "")
+        if not tokens:
+            return list(items), []
+        shown: List[Dict[str, Any]] = []
+        hidden: List[Dict[str, Any]] = []
+        for item in items:
+            tags = item.get("tags")
+            parts = [item.get("title"), item.get("snippet")] + (
+                list(tags) if isinstance(tags, (list, tuple)) else []
+            )
+            hay = " ".join(
+                re.sub(r"[^a-z0-9]", "", str(part).lower())
+                for part in parts
+                if part
+            )
+            (shown if any(t in hay for t in tokens) else hidden).append(item)
+        return shown, hidden
+
+    @staticmethod
+    def _inside_match_caveat(
+        topic: str, shown: int, hidden: List[Dict[str, Any]]
+    ) -> Optional[Dict[str, Any]]:
+        """The ``matched_inside_item`` caveat for the items that matched
+        the topic without showing it.
+
+        None unless some items show the topic and some do not: it is
+        the contrast that marks the second kind as the weaker match.
+        When nothing shows the topic the hidden matches are all there
+        is, and are left unremarked.
+        """
+        if not hidden or shown <= 0:
+            return None
+        titles = "; ".join(
+            str(i.get("title") or "Untitled") for i in hidden[:8]
+        )
+        if len(hidden) > 8:
+            titles += f"; and {len(hidden) - 8} more"
+        return {
+            "code": "matched_inside_item",
+            "count": len(hidden),
+            "message": (
+                f"{len(hidden)} of the {shown + len(hidden)} matches do "
+                f"not show '{topic}' in their title, tags or summary "
+                f"(the portal matched another form of the word, or "
+                f"text inside the item) and are listed after the ones "
+                f"that do: {titles}."
+            ),
+        }
 
     @staticmethod
     def _field_topic_tokens(topic: str) -> List[str]:
@@ -4198,7 +4277,13 @@ class ArcGISHubPlugin(DataPlugin):
                 results,
                 tuple(self._topic_alternatives(query)),
             )
-            results = list(results) + extras
+        else:
+            extras = []
+        # As in find_gis_content: direct matches that show the topic,
+        # then the ones matched on text inside them, then the extras.
+        shown, hidden = self._split_by_topic(query, results)
+        results = shown + hidden + extras
+        inside_caveat = self._inside_match_caveat(query, len(shown), hidden)
         structured = self._item_search_result(
             [self._item_record(i) for i in results],
             text=query,
@@ -4244,6 +4329,9 @@ class ArcGISHubPlugin(DataPlugin):
         )
         for caveat in extra_caveats:
             text += f"> **ALSO LISTED:** {caveat['message']}\n\n"
+        if inside_caveat:
+            text += f"> **WEAKER MATCHES:** {inside_caveat['message']}\n\n"
+            structured["caveats"].insert(0, inside_caveat)
         structured["caveats"][:0] = extra_caveats
         text += self._format_layer_section(results, query)
         text += (

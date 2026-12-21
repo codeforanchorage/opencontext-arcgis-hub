@@ -296,3 +296,122 @@ class TestNotPublished:
         _valid(ITEM_SEARCH, structured)
         assert _codes(structured) == ["no_results", "not_published"]
         assert NOT_HERE in text
+
+
+# ── 1.13.0: items the portal matched on text inside them ──────────────
+#
+# "schools" listed a camping-restrictions layer and a 2016 land use plan
+# between the school layers: the portal matches descriptions and layer
+# names, which the caller never sees.
+
+
+def _item(name, item_id, tags=(), snippet=None, type_="Feature Service"):
+    item = _service(name, item_id)
+    item.update(tags=list(tags), snippet=snippet, type=type_)
+    return item
+
+
+SCHOOLS = _item("AnchorageSchoolDistrict_Hosted", "1" * 32, ["ASD"])
+CAMPING = _item("AO2025-74_S2_CampingRestrictions", "2" * 32, ["APD", "Camp"])
+ROUTES = _item("ASD_SafeRoutes_2019", "3" * 32, snippet="Safe Routes To School")
+PLAN = _item("Land_Use_Plan_Map_fs", "4" * 32, ["Planning"])
+TAGGED = _item("Explorers Map", "5" * 32, ["High School project"], type_="Web Map")
+
+
+def _wire_direct(plugin, layers, gallery=()):
+    async def run_search(q, limit, sort_field="relevance"):
+        if "title:(" in q:
+            return []
+        return list(gallery) if "group:" in q else list(layers)
+
+    plugin._run_search = run_search
+    plugin._get_meta_json = AsyncMock(side_effect=RuntimeError("x"))
+
+
+class TestMatchedInsideItem:
+    def test_split_looks_at_title_tags_and_summary(self):
+        shown, hidden = ExamplePlugin._split_by_topic(
+            "schools", [SCHOOLS, CAMPING, ROUTES, PLAN, TAGGED]
+        )
+        assert [i["title"] for i in shown] == [
+            "AnchorageSchoolDistrict_Hosted",
+            "ASD_SafeRoutes_2019",
+            "Explorers Map",
+        ]
+        assert [i["title"] for i in hidden] == [
+            "AO2025-74_S2_CampingRestrictions",
+            "Land_Use_Plan_Map_fs",
+        ]
+
+    def test_a_topic_with_no_usable_word_hides_nothing(self):
+        shown, hidden = ExamplePlugin._split_by_topic("a", [CAMPING, PLAN])
+        assert (len(shown), hidden) == (2, [])
+
+    def test_sparse_items_do_not_break_the_split(self):
+        bare = {"id": "9" * 32, "title": None, "tags": None, "snippet": None}
+        assert ExamplePlugin._split_by_topic("parks", [bare]) == ([], [bare])
+
+    @pytest.mark.asyncio
+    async def test_find_gis_content_lists_hidden_matches_after(self, plugin):
+        _wire_direct(plugin, [SCHOOLS, CAMPING, ROUTES, PLAN])
+        text, structured = await plugin._find_gis_content({"topic": "schools"})
+        _valid(ITEM_SEARCH, structured)
+        assert [i["title"] for i in structured["items"]] == [
+            "AnchorageSchoolDistrict_Hosted",
+            "ASD_SafeRoutes_2019",
+            "AO2025-74_S2_CampingRestrictions",
+            "Land_Use_Plan_Map_fs",
+        ]
+        caveat = structured["caveats"][0]
+        assert caveat["code"] == "matched_inside_item"
+        assert caveat["count"] == 2
+        assert "2 of the 4 matches" in caveat["message"]
+        assert (
+            "AO2025-74_S2_CampingRestrictions; Land_Use_Plan_Map_fs"
+            in caveat["message"]
+        )
+        assert "> **WEAKER MATCHES:**" in text
+        assert text.index("ASD_SafeRoutes_2019**") < text.index(
+            "AO2025-74_S2_CampingRestrictions**"
+        )
+
+    @pytest.mark.asyncio
+    async def test_gallery_items_are_split_too(self, plugin):
+        viewer = _item("Parks App", "6" * 32, type_="Web Mapping Application")
+        _wire_direct(plugin, [SCHOOLS], gallery=[viewer])
+        _, structured = await plugin._find_gis_content({"topic": "schools"})
+        caveat = structured["caveats"][0]
+        assert caveat["code"] == "matched_inside_item"
+        assert "1 of the 2 matches" in caveat["message"]
+        assert "Parks App" in caveat["message"]
+
+    @pytest.mark.asyncio
+    async def test_no_note_when_every_item_shows_the_topic(self, plugin):
+        _wire_direct(plugin, [SCHOOLS, ROUTES])
+        text, structured = await plugin._find_gis_content({"topic": "schools"})
+        assert "matched_inside_item" not in _codes(structured)
+        assert "WEAKER MATCHES" not in text
+
+    @pytest.mark.asyncio
+    async def test_no_note_when_no_item_shows_the_topic(self, plugin):
+        _wire_direct(plugin, [CAMPING, PLAN])
+        text, structured = await plugin._find_gis_content({"topic": "schools"})
+        assert "matched_inside_item" not in _codes(structured)
+        assert [i["title"] for i in structured["items"]] == [
+            "AO2025-74_S2_CampingRestrictions",
+            "Land_Use_Plan_Map_fs",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_search_spatial_layers_does_the_same(self, plugin):
+        _wire_direct(plugin, [CAMPING, SCHOOLS, PLAN])
+        text, structured = await plugin._search_spatial_layers(
+            "schools", "layers", 10
+        )
+        _valid(ITEM_SEARCH, structured)
+        assert structured["items"][0]["title"] == (
+            "AnchorageSchoolDistrict_Hosted"
+        )
+        assert structured["caveats"][0]["code"] == "matched_inside_item"
+        assert "2 of the 3 matches" in structured["caveats"][0]["message"]
+        assert "> **WEAKER MATCHES:**" in text

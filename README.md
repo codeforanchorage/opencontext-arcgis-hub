@@ -112,6 +112,17 @@ not format-clean.
 
 ## Releases
 
+**1.13.0** -- topic searches put the matches that show the topic first.
+The portal matches a topic against text a caller never sees (an item's
+description, the names of its layers and fields) and against other
+forms of the word: "schools" listed a camping-restrictions layer and a
+2016 land use plan between the school layers. In find_gis_content and
+search_spatial_layers, direct matches with a topic word in their title,
+tags or summary now come first, and the rest follow with a
+`matched_inside_item` caveat naming them. Nothing is dropped; the
+related-term and title-word layers still come after both. No note when
+every match shows the topic, or none does.
+
 **1.12.0** -- two findings from five days of production logs:
 
 - **get_layer_schema names the service's other layers.** Called with no
