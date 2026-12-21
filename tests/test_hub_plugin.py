@@ -57,10 +57,31 @@ class TestInitialization:
 
             assert result is True
             assert plugin._initialized is True
+            # No portal call at startup, and idle connections are kept.
+            mock_client.get.assert_not_awaited()
+            limits = mock_client_class.call_args.kwargs["limits"]
+            assert limits.keepalive_expiry == 60.0
+
+    @pytest.mark.asyncio
+    async def test_initialize_with_portal_check(self, anchorage_config):
+        plugin = ExamplePlugin(anchorage_config)
+        plugin.CHECK_PORTAL_AT_STARTUP = True
+
+        with patch("httpx.AsyncClient") as mock_client_class:
+            mock_client = AsyncMock()
+            mock_response = Mock()
+            mock_response.raise_for_status = Mock()
+            mock_response.json.return_value = {"results": []}
+            mock_client.get = AsyncMock(return_value=mock_response)
+            mock_client_class.return_value = mock_client
+
+            assert await plugin.initialize() is True
+            mock_client.get.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_initialize_failure(self, anchorage_config):
         plugin = ExamplePlugin(anchorage_config)
+        plugin.CHECK_PORTAL_AT_STARTUP = True
 
         with patch("httpx.AsyncClient") as mock_client_class:
             mock_client = AsyncMock()
@@ -77,6 +98,7 @@ class TestInitialization:
     @pytest.mark.asyncio
     async def test_initialize_portal_error(self, anchorage_config):
         plugin = ExamplePlugin(anchorage_config)
+        plugin.CHECK_PORTAL_AT_STARTUP = True
 
         with patch("httpx.AsyncClient") as mock_client_class:
             mock_client = AsyncMock()

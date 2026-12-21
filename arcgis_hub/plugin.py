@@ -256,28 +256,46 @@ class ArcGISHubPlugin(DataPlugin):
         # layer/service ?f=json metadata. See META_CACHE_TTL_S.
         self._meta_cache: "OrderedDict[str, Tuple[float, Dict[str, Any]]]" = OrderedDict()
 
+    # How long an idle upstream connection is kept for reuse. httpx's
+    # default is 5 s, so a tool call arriving more than 5 s after the
+    # last one opened a new TLS connection to each host it used: a
+    # metadata GET measured 59 ms on a kept connection and 256 ms on a
+    # new one (December 2026). ArcGIS Online holds an idle connection
+    # for at least 60 s. A connection the far end has closed raises a
+    # transport error, which _send already retries.
+    KEEPALIVE_EXPIRY_S = 60.0
+    # Whether initialize() makes a portal search to prove the portal
+    # answers. Off: it cost every cold start about 0.3 s, and most cold
+    # starts serve tools/list or initialize, which call nothing
+    # upstream. A portal that is down or an org id that is wrong now
+    # shows as an error on the first tool call instead.
+    CHECK_PORTAL_AT_STARTUP = False
+
     async def initialize(self) -> bool:
         try:
             self.plugin_config = self.CONFIG_CLASS(**self.config)
             self.client = httpx.AsyncClient(
                 timeout=self.plugin_config.timeout,
+                limits=httpx.Limits(
+                    keepalive_expiry=self.KEEPALIVE_EXPIRY_S
+                ),
             )
 
-            # Test connectivity with a minimal search
-            resp = await self.client.get(
-                f"{self.plugin_config.portal_base_url}/search",
-                params={
-                    "q": f"orgid:{self.plugin_config.org_id}",
-                    "f": "json",
-                    "num": "1",
-                },
-            )
-            resp.raise_for_status()
-            data = resp.json()
-            if "error" in data:
-                raise RuntimeError(
-                    data["error"].get("message", str(data["error"]))
+            if self.CHECK_PORTAL_AT_STARTUP:
+                resp = await self.client.get(
+                    f"{self.plugin_config.portal_base_url}/search",
+                    params={
+                        "q": f"orgid:{self.plugin_config.org_id}",
+                        "f": "json",
+                        "num": "1",
+                    },
                 )
+                resp.raise_for_status()
+                data = resp.json()
+                if "error" in data:
+                    raise RuntimeError(
+                        data["error"].get("message", str(data["error"]))
+                    )
 
             self._initialized = True
             logger.info(
@@ -4024,6 +4042,29 @@ class ArcGISHubPlugin(DataPlugin):
             return all(t in hay for t in tokens)
 
         async def _layers(url: str) -> List[Tuple[Any, Dict[str, Any]]]:
+            if not re.search(r"/\d+$", url):
+                # <service>/layers answers with every layer and table
+                # and their fields in ONE call. Reading the root and
+                # then each layer in turn made a search that matched
+                # nothing cost 49 upstream calls and 2.9 s.
+                try:
+                    whole = await self._get_meta_json(f"{url}/layers")
+                    entries = [
+                        e
+                        for e in (whole.get("layers") or [])
+                        + (whole.get("tables") or [])
+                        if isinstance(e, dict)
+                    ]
+                    if any(isinstance(e.get("fields"), list) for e in entries):
+                        return [
+                            (e.get("id", 0), e)
+                            for e in entries[
+                                : self.FIELD_FALLBACK_LAYERS_PER_SERVICE
+                            ]
+                        ]
+                except Exception:
+                    pass
+                # A server without /layers: the root, then each layer.
             root = await self._get_meta_json(url)
             if re.search(r"/\d+$", url):
                 # The item URL is itself a layer (.../FeatureServer/0).

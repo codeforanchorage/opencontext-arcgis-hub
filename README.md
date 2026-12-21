@@ -112,6 +112,20 @@ not format-clean.
 
 ## Releases
 
+**1.14.0** -- three speed changes from a review (timings measured
+against Anchorage's portal, December 2026):
+
+- **Idle upstream connections are kept for 60 s** (`KEEPALIVE_EXPIRY_S`;
+  httpx's default is 5 s). A metadata GET took 59 ms on a kept
+  connection and 256 ms on a new one.
+- **No portal search at startup** (`CHECK_PORTAL_AT_STARTUP`, now
+  false). `initialize()` went from 576 ms to 167 ms; a portal that is
+  down shows as an error on the first tool call instead of at startup.
+- **The field-name scan reads `<service>/layers` once per service**
+  instead of the service root and then each layer. A find_gis_content
+  topic that matches nothing: 46 upstream calls and 2.8 s before, 20
+  calls and 1.6 s after. A server without `/layers` is read as before.
+
 **1.13.0** -- topic searches put the matches that show the topic first.
 The portal matches a topic against text a caller never sees (an item's
 description, the names of its layers and fields) and against other
