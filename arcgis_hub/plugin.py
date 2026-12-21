@@ -3490,29 +3490,32 @@ class ArcGISHubPlugin(DataPlugin):
         if not alternatives:
             return await self._find_gis_content_for(args)
 
-        async def hits(text: str) -> bool:
-            try:
-                found = await asyncio.gather(
-                    self._search_gallery(text, 1),
-                    self._search_org_layers(
-                        text, self.LAYER_TYPES + self.DATA_TYPES, 1
-                    ),
-                )
-            except Exception:
-                return False
-            return any(found)
+        limit = min(self._int_arg(args, "limit", 8), 50)
 
-        if await hits(topic):
+        # The search that decides whether a term finds anything is the
+        # same one the answer is built from, so it is run once and
+        # handed on. It used to be run twice: once for one item, to
+        # see, and then in full.
+        async def search(text: str) -> Optional[Tuple[Any, Any]]:
+            try:
+                found = await self._topic_search(text, limit)
+            except Exception:
+                return None
+            return found if any(found) else None
+
+        found = await search(topic)
+        if found:
             # The topic finds something under its own name -- often one
             # loosely related item ("right of way" found a land-use
             # plan). The layers under the related term are listed too.
             return await self._find_gis_content_for(
-                args, also_topics=alternatives
+                args, also_topics=alternatives, found=found
             )
         for alt in alternatives:
-            if await hits(alt):
+            found = await search(alt)
+            if found:
                 text, structured = await self._find_gis_content_for(
-                    {**args, "topic": alt}
+                    {**args, "topic": alt}, found=found
                 )
                 text = self._add_caveat(
                     text,
@@ -3630,11 +3633,28 @@ class ArcGISHubPlugin(DataPlugin):
                 )
         return extras, caveats
 
+    async def _topic_search(
+        self, topic: str, limit: int
+    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+        """(gallery items, layer and data items) for a topic."""
+        gallery, layers = await asyncio.gather(
+            self._search_gallery(topic, limit),
+            self._search_org_layers(
+                topic, self.LAYER_TYPES + self.DATA_TYPES, limit
+            ),
+        )
+        return gallery, layers
+
     async def _find_gis_content_for(
         self,
         args: Dict[str, Any],
         also_topics: Tuple[str, ...] = (),
+        found: Optional[
+            Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]
+        ] = None,
     ) -> Tuple[str, Dict[str, Any]]:
+        """``found`` is the result of _topic_search for this topic and
+        limit when the caller has already run it."""
         topic = args.get("topic", "").strip()
         if not topic:
             raise ToolInputError(
@@ -3645,12 +3665,9 @@ class ArcGISHubPlugin(DataPlugin):
             )
         limit = min(self._int_arg(args, "limit", 8), 50)
 
-        gallery_results, layer_results = await asyncio.gather(
-            self._search_gallery(topic, limit),
-            self._search_org_layers(
-                topic, self.LAYER_TYPES + self.DATA_TYPES, limit
-            ),
-        )
+        if found is None:
+            found = await self._topic_search(topic, limit)
+        gallery_results, layer_results = list(found[0]), list(found[1])
 
         extra_caveats: List[Dict[str, Any]] = []
         inside_caveat: Optional[Dict[str, Any]] = None
@@ -5705,6 +5722,9 @@ class ArcGISHubPlugin(DataPlugin):
     # ArcGIS maxRecordCount is usually 1000 or 2000. We page through with
     # resultOffset at this step until AGG_SOURCE_LIMIT is reached.
     AGG_PAGE_SIZE = 1000
+    # How many pages _paged_geojson_fetch asks for at once after the
+    # first. 1 fetches them one after another, as before 1.15.0.
+    PAGE_CONCURRENCY = 4
 
     # Transient-failure retry for the spatial fetch path
     # (_paged_geojson_fetch, used by aggregate + coverage). Cold starts and
@@ -7178,75 +7198,117 @@ class ArcGISHubPlugin(DataPlugin):
         out_fields = OutFieldsValidator.validate(out_fields or "*")
         features: List[Dict[str, Any]] = []
         offset = 0
-        page_size = self.AGG_PAGE_SIZE
         last_first_id: Any = None
-        while len(features) < limit:
-            requested = min(page_size, limit - len(features))
+
+        async def _page(at: int, count: int) -> Dict[str, Any]:
             params = {
                 "where": where,
                 "outFields": out_fields,
                 "returnGeometry": "true",
                 "outSR": "4326",
                 "f": "geojson",
-                "resultRecordCount": str(requested),
-                "resultOffset": str(offset),
+                "resultRecordCount": str(count),
+                "resultOffset": str(at),
                 "maxAllowableOffset": str(self.GEOMETRY_SIMPLIFY_OFFSET_DEG),
             }
             if extra_params:
                 params.update(extra_params)
             if method == "post":
-                data = await self._request_json_with_retry(
+                return await self._request_json_with_retry(
                     query_url, method="post", data=params
                 )
-            else:
-                data = await self._request_json_with_retry(
-                    query_url, method="get", params=params
-                )
-            page = data.get("features") or []
-            if not page:
-                break
-            # A server that ignores resultOffset returns page one again;
-            # stop rather than collect the same features until `limit`.
-            # Identify the page by its first feature's `id` when the
-            # server sends one. It only does when the object-id field is
-            # among outFields, so otherwise use the feature itself; a
-            # guard keyed on `id` alone never fired for those fetches.
-            first_id: Any = None
-            if isinstance(page[0], dict):
-                first_id = page[0].get("id")
-                if first_id is None:
-                    try:
-                        first_id = json.dumps(
-                            page[0], sort_keys=True, separators=(",", ":")
-                        )
-                    except (TypeError, ValueError):
-                        first_id = None
-            if offset and first_id is not None and first_id == last_first_id:
-                logger.warning(
-                    "Paging stalled on %s: resultOffset=%s returned the "
-                    "previous page again",
-                    self._url_label(query_url),
-                    offset,
-                )
-                break
-            last_first_id = first_id
-            features.extend(page)
-            offset += len(page)
-            # A short page is the end ONLY if the server does not say
-            # otherwise: a layer whose maxRecordCount is below the page
-            # size returns short pages all the way through, flagged
-            # with exceededTransferLimit. Stopping on length alone
-            # fetched one page of such a layer and reported it as all.
-            props = data.get("properties")
-            exceeded = bool(
-                data.get("exceededTransferLimit")
-                or (
-                    isinstance(props, dict)
-                    and props.get("exceededTransferLimit")
-                )
+            return await self._request_json_with_retry(
+                query_url, method="get", params=params
             )
-            if len(page) < requested and not exceeded:
-                break
+
+        # The first page is fetched alone: it shows how many features
+        # the server gives per page (``step``). The pages after it are
+        # then asked for several at a time at the offsets that follow
+        # from that. Four pages one after another took 1.24 s and
+        # 0.34-0.44 s together (December 2026). The answers are still
+        # read in order with the same checks as before, and a page
+        # that is shorter than ``step`` without being the last makes
+        # every later offset of the round wrong: those answers are
+        # dropped and the rest is fetched one page at a time.
+        step: Optional[int] = None
+        together = max(1, int(self.PAGE_CONCURRENCY))
+        done = False
+        while not done and len(features) < limit:
+            if step is None or together == 1:
+                size = step or self.AGG_PAGE_SIZE
+                wanted = [(offset, min(size, limit - offset))]
+            else:
+                wanted = [
+                    (offset + i * step, min(step, limit - offset - i * step))
+                    for i in range(together)
+                    if offset + i * step < limit
+                ]
+            answers = await asyncio.gather(
+                *[_page(at, count) for at, count in wanted]
+            )
+            for (at, requested), data in zip(wanted, answers):
+                if at != offset:
+                    # An earlier page of this round came back short.
+                    together = 1
+                    break
+                page = data.get("features") or []
+                if not page:
+                    done = True
+                    break
+                # A server that ignores resultOffset returns page one
+                # again; stop rather than collect the same features
+                # until `limit`. Identify the page by its first
+                # feature's `id` when the server sends one. It only
+                # does when the object-id field is among outFields, so
+                # otherwise use the feature itself; a guard keyed on
+                # `id` alone never fired for those fetches.
+                first_id: Any = None
+                if isinstance(page[0], dict):
+                    first_id = page[0].get("id")
+                    if first_id is None:
+                        try:
+                            first_id = json.dumps(
+                                page[0],
+                                sort_keys=True,
+                                separators=(",", ":"),
+                            )
+                        except (TypeError, ValueError):
+                            first_id = None
+                if (
+                    offset
+                    and first_id is not None
+                    and first_id == last_first_id
+                ):
+                    logger.warning(
+                        "Paging stalled on %s: resultOffset=%s returned "
+                        "the previous page again",
+                        self._url_label(query_url),
+                        offset,
+                    )
+                    done = True
+                    break
+                last_first_id = first_id
+                features.extend(page[: limit - len(features)])
+                offset += len(page)
+                if step is None:
+                    step = len(page)
+                # A short page is the end ONLY if the server does not
+                # say otherwise: a layer whose maxRecordCount is below
+                # the page size returns short pages all the way
+                # through, flagged with exceededTransferLimit. Stopping
+                # on length alone fetched one page of such a layer and
+                # reported it as all.
+                props = data.get("properties")
+                exceeded = bool(
+                    data.get("exceededTransferLimit")
+                    or (
+                        isinstance(props, dict)
+                        and props.get("exceededTransferLimit")
+                    )
+                )
+                if len(page) < requested and not exceeded:
+                    done = True
+                    break
         return features
 
     async def _aggregate_by_polygon(

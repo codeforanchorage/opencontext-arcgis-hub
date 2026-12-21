@@ -175,5 +175,6 @@ class TestPagingStallGuardWithoutFeatureIds:
             features = await plugin._paged_geojson_fetch(
                 LAYER, where="1=1", out_fields="Shape__Area", limit=1000
             )
-        assert request.await_count == 2
+        # Page one, then one round of the pages after it.
+        assert request.await_count == 1 + plugin.PAGE_CONCURRENCY
         assert len(features) == 2

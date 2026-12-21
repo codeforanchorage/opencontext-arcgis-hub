@@ -112,6 +112,21 @@ not format-clean.
 
 ## Releases
 
+**1.15.0** -- two more speed changes from the same review:
+
+- **Pages of a large fetch are requested four at a time**
+  (`PAGE_CONCURRENCY`; 1 restores one at a time). The first page is
+  still fetched alone, to learn the server's page size; the answers
+  are read in order with the same end, stall and short-page checks. A
+  page cut short midway drops the answers fetched past it and the rest
+  is read one page at a time. 5,000 address points: 1.8-1.9 s to
+  0.8-1.0 s uncached, 0.7 s to 0.2-0.4 s when the upstream had them
+  cached. This is the fetch behind aggregate_by_polygon,
+  coverage_by_polygon and the spanning tool.
+- **A topic with a synonym runs each portal search once.** The search
+  that decides whether "plats" finds anything is now the one the
+  answer is built from.
+
 **1.14.0** -- three speed changes from a review (timings measured
 against Anchorage's portal, December 2026):
 

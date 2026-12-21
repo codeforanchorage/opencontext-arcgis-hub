@@ -641,22 +641,32 @@ class TestPagedFetch:
     ):
         """A layer whose maxRecordCount (500) is under the page size:
         every page is 'short', each flagged exceededTransferLimit."""
-        pages = [
-            {"features": _features(0, 500), "exceededTransferLimit": True},
-            {
+        pages = {
+            "0": {"features": _features(0, 500), "exceededTransferLimit": True},
+            "500": {
                 "features": _features(500, 500),
                 "properties": {"exceededTransferLimit": True},
             },
-            {"features": _features(1000, 300)},
-        ]
-        plugin._request_json_with_retry = AsyncMock(side_effect=pages)
+            "1000": {"features": _features(1000, 300)},
+        }
+
+        async def answer(url, method="get", params=None, data=None):
+            return pages.get(params["resultOffset"], {"features": []})
+
+        plugin._request_json_with_retry = AsyncMock(side_effect=answer)
         got = await plugin._paged_geojson_fetch(LAYER, "1=1", "*", 5000)
-        assert len(got) == 1300
+        assert [f["id"] for f in got] == list(range(1300))
         offsets = [
             c.kwargs["params"]["resultOffset"]
             for c in plugin._request_json_with_retry.call_args_list
         ]
-        assert offsets == ["0", "500", "1000"]
+        # The first page alone, then the following offsets together
+        # (1.15.0); every page is asked for at the server's own size.
+        assert offsets[:3] == ["0", "500", "1000"]
+        assert {
+            c.kwargs["params"]["resultRecordCount"]
+            for c in plugin._request_json_with_retry.call_args_list[1:]
+        } == {"500"}
 
     @pytest.mark.asyncio
     async def test_unflagged_short_page_still_ends_the_fetch(self, plugin):
@@ -674,7 +684,11 @@ class TestPagedFetch:
         plugin._request_json_with_retry = AsyncMock(return_value=same)
         got = await plugin._paged_geojson_fetch(LAYER, "1=1", "*", 5000)
         assert len(got) == 500
-        assert plugin._request_json_with_retry.call_count == 2
+        # Page one, then one round of the pages after it.
+        assert (
+            plugin._request_json_with_retry.call_count
+            == 1 + plugin.PAGE_CONCURRENCY
+        )
 
 
 class TestCapsAreLoud:
