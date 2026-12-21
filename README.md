@@ -112,6 +112,21 @@ not format-clean.
 
 ## Releases
 
+**1.12.0** -- two findings from five days of production logs:
+
+- **get_layer_schema names the service's other layers.** Called with no
+  `layer_index` on a service that holds several layers, it answers with
+  layer 0's schema and an `other_layers` caveat listing the rest, as the
+  data tools already did. A schools service (points, then attendance
+  areas) and a streets service were both read with no such hint.
+- **A deployment can list topics its portal does not publish.**
+  `TOPICS_NOT_PUBLISHED` maps the words of a topic to a note. When
+  find_gis_content or search_spatial_layers finds nothing for such a
+  topic, or (find_gis_content) only items sharing one of its words, the
+  answer carries a `not_published` caveat with that note. A search that
+  matches every word never shows it, so a layer published later is
+  found. Empty in the shared plugin.
+
 **1.11.0** -- three findings from two days of production logs:
 
 - **query_data says when IS NULL misses blank text.** Many hosted

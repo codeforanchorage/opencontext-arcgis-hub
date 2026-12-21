@@ -3408,6 +3408,28 @@ class ArcGISHubPlugin(DataPlugin):
         "landmarks": ("historic",),
     }
 
+    # Subjects people ask for that this portal is known NOT to publish,
+    # as {words: what to tell the caller}. A key matches a topic that
+    # has all of its words (plural or singular). Used only when a
+    # search finds nothing, or nothing with all the topic's words, so
+    # a layer published later is found and the note goes away by
+    # itself. Empty here; a deployment lists its own.
+    TOPICS_NOT_PUBLISHED: Dict[str, str] = {}
+
+    @classmethod
+    def _not_published_caveat(cls, topic: str) -> Optional[Dict[str, Any]]:
+        """The ``not_published`` caveat for a topic, or None."""
+        stems = {
+            w.rstrip("s") for w in re.findall(r"[a-z0-9]+", topic.lower())
+        }
+        for key, message in cls.TOPICS_NOT_PUBLISHED.items():
+            wanted = {
+                w.rstrip("s") for w in re.findall(r"[a-z0-9]+", key.lower())
+            }
+            if wanted and wanted <= stems:
+                return {"code": "not_published", "message": message}
+        return None
+
     @classmethod
     def _topic_alternatives(cls, topic: str) -> List[str]:
         """The synonyms of the whole topic ("right of way"), then the
@@ -3673,6 +3695,22 @@ class ArcGISHubPlugin(DataPlugin):
                 "word first. If still nothing, browse the full "
                 f"gallery: {gallery_url}"
             )
+            absent = self._not_published_caveat(topic)
+            if absent:
+                text = (
+                    f"No {city} GIS content found for topic '{topic}'."
+                    f"\n\n**NOT PUBLISHED:** {absent['message']}"
+                )
+                structured = self._item_search_result(
+                    records,
+                    text=topic,
+                    limit=limit,
+                    no_results_message=(
+                        f"No {city} GIS content found for '{topic}'."
+                    ),
+                )
+                structured["caveats"].append(absent)
+                return text, structured
             text = (
                 f"No {city} GIS content found for topic '{topic}'.\n\n"
                 f"NEXT STEP: retry with a broader, simpler keyword. "
@@ -3695,6 +3733,7 @@ class ArcGISHubPlugin(DataPlugin):
 
         text = f"## {city} GIS Content: '{topic}'\n\n"
         relaxed_note = ""
+        absent = None
         if relaxed_words:
             relaxed_note = (
                 f"No item matches all the words of '{topic}'. These "
@@ -3703,6 +3742,9 @@ class ArcGISHubPlugin(DataPlugin):
                 f"a word with the topic."
             )
             text += f"> **PARTIAL MATCH:** {relaxed_note}\n\n"
+            absent = self._not_published_caveat(topic)
+            if absent:
+                text += f"> **NOT PUBLISHED:** {absent['message']}\n\n"
         for caveat in extra_caveats:
             text += f"> **ALSO LISTED:** {caveat['message']}\n\n"
         if layer_results:
@@ -3745,6 +3787,8 @@ class ArcGISHubPlugin(DataPlugin):
                 },
             )
         structured["caveats"][0:0] = extra_caveats
+        if absent:
+            structured["caveats"].insert(0, absent)
         return text, structured
 
     @staticmethod
@@ -4168,6 +4212,22 @@ class ArcGISHubPlugin(DataPlugin):
                 "also search the curated public gallery."
             ),
         )
+        absent = None if results else self._not_published_caveat(query)
+        if absent:
+            structured["caveats"] = [
+                {
+                    "code": "no_results",
+                    "message": (
+                        f"No {city} spatial layers/data found matching "
+                        f"'{query}'."
+                    ),
+                },
+                absent,
+            ]
+            return (
+                f"No {city} spatial layers/data found matching "
+                f"'{query}'.\n\n**NOT PUBLISHED:** {absent['message']}"
+            ), structured
         if not results:
             return (
                 f"No {city} spatial layers/data found matching "
@@ -4251,6 +4311,12 @@ class ArcGISHubPlugin(DataPlugin):
             raise ToolInputError("provide either item_id or service_url.")
 
         service_url = service_url.rstrip("/")
+        # The caller chose no layer: neither a layer_index nor a URL
+        # that ends in one. Then the schema below is layer 0's, and
+        # the answer says which other layers the service holds.
+        layer_defaulted = args.get("layer_index") is None and not re.search(
+            r"/\d+$", service_url
+        )
         if not re.search(r"/\d+$", service_url):
             service_url = f"{service_url}/{layer_index}"
 
@@ -4319,6 +4385,12 @@ class ArcGISHubPlugin(DataPlugin):
                     ),
                 }
             )
+            if layer_defaulted:
+                text = self._add_caveat(
+                    text,
+                    structured,
+                    await self._schema_other_layers(service_url),
+                )
             return text, structured
 
         text = f"## Schema: {item_title}\n"
@@ -4408,7 +4480,54 @@ class ArcGISHubPlugin(DataPlugin):
                     ),
                 }
             )
+        if layer_defaulted:
+            text = self._add_caveat(
+                text,
+                structured,
+                await self._schema_other_layers(service_url),
+            )
         return text, structured
+
+    async def _schema_other_layers(
+        self, layer_url: str
+    ) -> Optional[Dict[str, Any]]:
+        """The ``other_layers`` caveat for a schema read with no layer
+        chosen, or None for a one-layer service. Best-effort.
+
+        The data tools say when a service holds more layers than the
+        one they read; get_layer_schema did not, and it is the call a
+        client makes first. In December 2026 a client read the schema
+        of a schools service (points, then three attendance-area
+        layers) and of the streets service and was told of neither's
+        other layers.
+        """
+        m = re.search(r"^(.*)/(\d+)$", layer_url)
+        if not m:
+            return None
+        try:
+            entries = self._service_entries(
+                await self._get_meta_json(m.group(1))
+            )
+        except Exception:
+            return None
+        chosen = int(m.group(2))
+        if len(entries) < 2:
+            return None
+        chosen_name = next((n for i, n in entries if i == chosen), "?")
+        others = ", ".join(
+            f"{i} ({n})" for i, n in entries[:40] if i != chosen
+        )
+        return {
+            "code": "other_layers",
+            "count": len(entries) - 1,
+            "message": (
+                f"This service holds {len(entries)} layers and this is "
+                f"the schema of layer {chosen} ({chosen_name}) ONLY. "
+                f"Other layers: {others}. Their fields differ: for one "
+                f"of those, repeat the call with layer_index=<n>, and "
+                f"pass the same layer_index to the data tools."
+            ),
+        }
 
     async def _search_layers_by_field(
         self, args: Dict[str, Any]
