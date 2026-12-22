@@ -5762,6 +5762,15 @@ class ArcGISHubPlugin(DataPlugin):
     # looking like a small DDoS to muniorg.maps.arcgis.com when a
     # classification layer has hundreds of polygons.
     SPANNING_QUERY_CONCURRENCY = 10
+    # One spatial query is sent per distinct classification value, so a
+    # field with a value per polygon (an id, a name) would send
+    # thousands from one call. More values than this is refused before
+    # any is sent; a zoning layer has about 50.
+    SPANNING_MAX_VALUES = 200
+    # Spatial queries one call may send in all, counting the
+    # per-polygon fall-back for a value too large to send whole and
+    # the second look. Past it the rest are reported as skipped.
+    SPANNING_MAX_QUERIES = 300
 
     # coverage_by_polygon fetches overlay footprints in BATCHES of target
     # polygons (one spatial query per batch, not per target) then assigns
@@ -9747,6 +9756,16 @@ class ArcGISHubPlugin(DataPlugin):
         by_value: Dict[Any, List[Dict[str, Any]]] = defaultdict(list)
         for value, geom in valid_cls:
             by_value[value].append(geom)
+        if len(by_value) > self.SPANNING_MAX_VALUES:
+            raise ToolInputError(
+                f"`{classification_field}` has {len(by_value):,} distinct "
+                f"values among the classification polygons near the "
+                f"source features, and this tool sends one spatial query "
+                f"per value (at most {self.SPANNING_MAX_VALUES}). Use a "
+                f"field that holds a category (a zone, a district), not "
+                f"an id or a name per polygon, or narrow "
+                f"classification_where / source_where."
+            )
         # See EDGE_TOLERANCE_M: without it a parcel sharing an edge with
         # the next zone "spans" both.
         edge_tolerance = self._edge_tolerance_of(src_meta)
@@ -9768,6 +9787,8 @@ class ArcGISHubPlugin(DataPlugin):
         skipped_polys = 0
         rate_limited = False
         timed_out = False
+        queries_sent = 0
+        query_cap_hit = False
 
         # Each (value, area as drawn) that was queried, for the second
         # look below.
@@ -9782,6 +9803,7 @@ class ArcGISHubPlugin(DataPlugin):
             shrunk area; with ``only_ids``, to those of them the area as
             drawn contains outright."""
             nonlocal skipped_polys, rate_limited, timed_out
+            nonlocal queries_sent, query_cap_hit
             if only_ids is None:
                 units.append((value, esri_geom))
             params = {
@@ -9804,6 +9826,16 @@ class ArcGISHubPlugin(DataPlugin):
             if only_ids is not None:
                 params["objectIds"] = ",".join(map(str, only_ids))
             async with sem:
+                # The upstream has said stop: the queries still waiting
+                # are not sent after it.
+                if rate_limited:
+                    skipped_polys += 1
+                    return
+                if queries_sent >= self.SPANNING_MAX_QUERIES:
+                    query_cap_hit = True
+                    skipped_polys += 1
+                    return
+                queries_sent += 1
                 try:
                     resp = await self._send("post",
                         f"{source_url}/query", data=params
@@ -9994,6 +10026,9 @@ class ArcGISHubPlugin(DataPlugin):
                         + (
                             "upstream rate limit"
                             if rate_limited
+                            else f"the limit of {self.SPANNING_MAX_QUERIES}"
+                            " spatial queries per call was reached"
+                            if query_cap_hit
                             else f"ran out of the {TOOL_CALL_BUDGET_S:g}s"
                             " per-call time budget"
                             if timed_out
@@ -10015,6 +10050,13 @@ class ArcGISHubPlugin(DataPlugin):
                     "results below are partial. Wait 60s and retry, "
                     "or narrow `classification_where` to reduce the "
                     "per-call query count."
+                )
+            elif query_cap_hit:
+                note = (
+                    f"**The limit of {self.SPANNING_MAX_QUERIES} spatial "
+                    "queries per call was reached** -- results below "
+                    "are partial (an undercount). Narrow "
+                    "`classification_where` / `source_where`."
                 )
             elif timed_out:
                 note = (

@@ -112,6 +112,19 @@ not format-clean.
 
 ## Releases
 
+**1.15.1** -- the spanning tool bounds what one call can send upstream
+(from a security review):
+
+- **More than 200 distinct classification values is refused**
+  (`SPANNING_MAX_VALUES`) before any query is sent. The tool sends one
+  spatial query per value, so a field with a value per polygon (an id)
+  sent thousands from one call; a zoning layer has about 50.
+- **At most 300 spatial queries per call** (`SPANNING_MAX_QUERIES`),
+  counting the per-polygon fall-back and the second look. The rest are
+  reported as skipped, with the reason.
+- **A rate-limit answer stops the queries still waiting**; before, they
+  were all sent anyway.
+
 **1.15.0** -- two more speed changes from the same review:
 
 - **Pages of a large fetch are requested four at a time**
