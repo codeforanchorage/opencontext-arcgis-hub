@@ -70,6 +70,13 @@ _call_deadline: contextvars.ContextVar[Optional[float]] = (
     contextvars.ContextVar("arcgis_hub_call_deadline", default=None)
 )
 
+# Retries made so far by the tool call currently executing, as a
+# one-item list: gather()ed subtasks get a copy of the context, and the
+# copy holds the same list, so they all count into it.
+_call_retries: contextvars.ContextVar[Optional[List[int]]] = (
+    contextvars.ContextVar("arcgis_hub_call_retries", default=None)
+)
+
 
 class UpstreamTimeoutError(RuntimeError):
     """ArcGIS did not answer in time. Never retried."""
@@ -5731,6 +5738,11 @@ class ArcGISHubPlugin(DataPlugin):
     # brief ArcGIS blips otherwise surface as an opaque "Tool execution
     # failed". Keep attempts few and backoff short -- the gateway ceiling is 29s.
     ARCGIS_MAX_ATTEMPTS = 3
+    # Retries one tool call may make in all, across every request it
+    # sends. A call sends up to hundreds of requests; when the upstream
+    # is failing, retrying each of them tripled the load on it. A
+    # passing blip needs one or two.
+    CALL_MAX_RETRIES = 3
     ARCGIS_RETRY_BACKOFF_S = 0.4
 
     # Portal item records and layer/service metadata (?f=json) change only
@@ -6959,6 +6971,9 @@ class ArcGISHubPlugin(DataPlugin):
     def _may_retry(self, attempt: int) -> bool:
         if attempt >= self.ARCGIS_MAX_ATTEMPTS:
             return False
+        used = _call_retries.get()
+        if used is not None and used[0] >= self.CALL_MAX_RETRIES:
+            return False
         deadline = _call_deadline.get()
         return (
             deadline is None
@@ -6966,6 +6981,9 @@ class ArcGISHubPlugin(DataPlugin):
         )
 
     async def _backoff(self, attempt: int, url: str, why: str) -> None:
+        used = _call_retries.get()
+        if used is not None:
+            used[0] += 1
         logger.warning(
             "transient ArcGIS failure on %s (%s); retry %d",
             self._url_label(url),
@@ -12842,6 +12860,7 @@ class ArcGISHubPlugin(DataPlugin):
         self, tool_name: str, arguments: Dict[str, Any]
     ) -> ToolResult:
         token = _call_deadline.set(time.monotonic() + TOOL_CALL_BUDGET_S)
+        retries_token = _call_retries.set([0])
         try:
             try:
                 arguments = self._clean_arguments(tool_name, arguments)
@@ -12882,6 +12901,7 @@ class ArcGISHubPlugin(DataPlugin):
                     )
             return result
         finally:
+            _call_retries.reset(retries_token)
             _call_deadline.reset(token)
 
     # What a layer's title can look like when one is passed where an

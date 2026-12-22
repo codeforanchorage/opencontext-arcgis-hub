@@ -112,6 +112,12 @@ not format-clean.
 
 ## Releases
 
+**1.15.2** -- one tool call makes at most three retries in all
+(`CALL_MAX_RETRIES`), across every request it sends. Each request was
+retried up to twice on a 5xx or a connection error on its own count, so
+a call that sends many requests sent a failing upstream three times as
+many. A passing failure is retried as before.
+
 **1.15.1** -- the spanning tool bounds what one call can send upstream
 (from a security review):
 
