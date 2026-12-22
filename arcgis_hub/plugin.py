@@ -2054,6 +2054,11 @@ class ArcGISHubPlugin(DataPlugin):
             code = error_in_body.get("code", "unknown")
             msg = error_in_body.get("message", "Unknown error")
             details = error_in_body.get("details", [])
+            missing = await self._missing_layer(
+                service_url, f"{msg} {details}"
+            )
+            if missing:
+                raise missing
             raise RuntimeError(
                 f"Feature Service query failed (code {code}): "
                 + self._rewrite_arcgis_error(
@@ -2228,6 +2233,11 @@ class ArcGISHubPlugin(DataPlugin):
             code = error_in_body.get("code", "unknown")
             msg = error_in_body.get("message", "Unknown error")
             details = error_in_body.get("details", [])
+            missing = await self._missing_layer(
+                query_url, f"{msg} {details}"
+            )
+            if missing:
+                raise missing
             raise RuntimeError(
                 f"Feature Service spatial query failed (code {code}): "
                 + self._rewrite_arcgis_error(
@@ -2742,6 +2752,11 @@ class ArcGISHubPlugin(DataPlugin):
             code = error_in_body.get("code", "unknown")
             msg = error_in_body.get("message", "Unknown error")
             details = error_in_body.get("details", [])
+            missing = await self._missing_layer(
+                query_url, f"{msg} {details}"
+            )
+            if missing:
+                raise missing
             raise RuntimeError(
                 f"Feature Service spatial query failed (code {code}): "
                 + self._rewrite_arcgis_error(
@@ -5174,6 +5189,57 @@ class ArcGISHubPlugin(DataPlugin):
                 f"service. Available layer_index values: {listing}."
             )
 
+    _MISSING_LAYER_RE = re.compile(
+        r"requested layer \(layerId: ?(\d+)\) was not found", re.I
+    )
+
+    async def _missing_layer(
+        self, url: str, error_text: str
+    ) -> Optional[Exception]:
+        """The error to raise in place of ArcGIS's answer for a layer a
+        service does not have, or None when it is not that error or the
+        service's layers cannot be listed.
+
+        ArcGIS says "The requested layer (layerId: 0) was not found" to
+        a metadata read and just "Invalid URL" to a query. The tools
+        read layer 0 unless told otherwise, and a service need not have
+        one: Anchorage's People Mover bus routes service holds layer 14
+        only. The caller got ArcGIS's sentence and nothing about which
+        layers there are (logs of 2026-12-22).
+        """
+        text = error_text or ""
+        explicit = bool(self._MISSING_LAYER_RE.search(text))
+        if not explicit and "invalid url" not in text.lower():
+            return None
+        m = re.search(r"^(.*?/(?:Feature|Map)Server)/(\d+)(?:/|$)", url)
+        if not m:
+            return None
+        try:
+            entries = self._service_entries(
+                await self._get_meta_json(m.group(1))
+            )
+        except Exception:
+            return None
+        if not entries:
+            return None
+        if int(m.group(2)) in {i for i, _ in entries}:
+            if not explicit:
+                return None
+            # Listed by the service and refused by the layer: seen
+            # while a layer is being republished.
+            return RuntimeError(
+                f"ArcGIS reports layer {m.group(2)} of this service as "
+                f"not found, although the service lists it. The layer "
+                f"is probably being republished; try again in a minute."
+            )
+        listing = ", ".join(f"{i} ({n})" for i, n in entries[:40])
+        return ToolInputError(
+            f"layer_index {m.group(2)} does not exist on this service "
+            f"(the tools read layer 0 when none is given). Available "
+            f"layer_index values: {listing}. On a tool that takes two "
+            f"layers, pass the <role>_layer_index of this item."
+        )
+
     async def _layer_notes(
         self,
         item_id: str,
@@ -7127,9 +7193,11 @@ class ArcGISHubPlugin(DataPlugin):
             # reached the caller as "Tool execution failed".
             err = data["error"]
             msg = err.get("message") if isinstance(err, dict) else None
-            raise RuntimeError(
-                (msg or "").strip() or self._arcgis_error_text(err)
+            text = (msg or "").strip() or self._arcgis_error_text(err)
+            missing = await self._missing_layer(
+                url, f"{text} {self._arcgis_error_text(err)}"
             )
+            raise missing or RuntimeError(text)
         if validate is not None:
             validate(data)
         self._meta_cache[url] = (now + self.META_CACHE_TTL_S, data)
@@ -7194,7 +7262,10 @@ class ArcGISHubPlugin(DataPlugin):
                         transient = True
                         last_desc = self._arcgis_error_text(err)
                     else:
-                        raise RuntimeError(
+                        missing = await self._missing_layer(
+                            url, self._arcgis_error_text(err)
+                        )
+                        raise missing or RuntimeError(
                             f"Feature Service query failed: "
                             f"{self._arcgis_error_text(err)}"
                         )

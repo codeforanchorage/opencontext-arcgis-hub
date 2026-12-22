@@ -112,6 +112,13 @@ not format-clean.
 
 ## Releases
 
+**1.15.3** -- a service with no layer 0 says which layers it has. The
+tools read layer 0 unless told otherwise, and ArcGIS answers "The
+requested layer (layerId: 0) was not found" (or, to a query, just
+"Invalid URL") for a service that starts at another id. The error now
+lists the service's layers and says to pass `layer_index`. A layer the
+service lists but refuses is reported as probably being republished.
+
 **1.15.2** -- one tool call makes at most three retries in all
 (`CALL_MAX_RETRIES`), across every request it sends. Each request was
 retried up to twice on a 5xx or a connection error on its own count, so
