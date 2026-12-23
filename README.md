@@ -112,6 +112,14 @@ not format-clean.
 
 ## Releases
 
+**1.15.4** -- the spanning tool refuses a field with too many values
+before it reads the polygons. The refusal added in 1.15.1 came after
+up to 5,000 polygons were fetched with their geometry (about 12
+seconds on a parcel layer). Where the service can count distinct
+values (`supportsCountDistinct`), one count request now decides it
+(about 3 seconds). The source count and its bounding box are read
+together, so a call that goes on is no slower.
+
 **1.15.3** -- a service with no layer 0 says which layers it has. The
 tools read layer 0 unless told otherwise, and ArcGIS answers "The
 requested layer (layerId: 0) was not found" (or, to a query, just

@@ -5606,6 +5606,36 @@ class ArcGISHubPlugin(DataPlugin):
         except Exception:
             return None
 
+    async def _distinct_count(
+        self,
+        layer_url: str,
+        where: str,
+        field: str,
+        extra_params: Optional[Dict[str, str]] = None,
+    ) -> Optional[int]:
+        """How many distinct values ``field`` has among the features
+        matching ``where`` (and ``extra_params``, a spatial filter), in
+        one small request. Best-effort: None when the count is not
+        known. A NULL may be counted as a value."""
+        params = {
+            "where": where,
+            "outFields": field,
+            "returnDistinctValues": "true",
+            "returnCountOnly": "true",
+            "returnGeometry": "false",
+            "f": "json",
+        }
+        params.update(extra_params or {})
+        try:
+            resp = await self._send(
+                "get", f"{layer_url}/query", params=params
+            )
+            resp.raise_for_status()
+            count = resp.json().get("count")
+            return int(count) if count is not None else None
+        except Exception:
+            return None
+
     async def _source_extent_filter(
         self, layer_url: str, where: str
     ) -> Optional[Dict[str, str]]:
@@ -9686,8 +9716,11 @@ class ArcGISHubPlugin(DataPlugin):
         # matching source_where than the cap. Doing this up front saves
         # the per-classification spatial-query round-trips that would
         # otherwise be wasted.
-        source_count = await self._get_record_count(
-            source_url, source_where
+        # The bounding box of the same features is read alongside the
+        # count: it is needed as soon as the count passes.
+        source_count, extent_filter = await asyncio.gather(
+            self._get_record_count(source_url, source_where),
+            self._source_extent_filter(source_url, source_where),
         )
         if source_count is None:
             # _get_record_count returns None on ANY failure, including a
@@ -9746,9 +9779,37 @@ class ArcGISHubPlugin(DataPlugin):
         # One parcel then needs a handful of zoning polygons instead of
         # the whole layer, which is both faster and keeps a large layer
         # under the cap.
-        extent_filter = await self._source_extent_filter(
-            source_url, source_where
-        )
+
+        def too_many_values(n: int) -> ToolInputError:
+            return ToolInputError(
+                f"`{classification_field}` has {n:,} distinct "
+                f"values among the classification polygons near the "
+                f"source features, and this tool sends one spatial query "
+                f"per value (at most {self.SPANNING_MAX_VALUES}). Use a "
+                f"field that holds a category (a zone, a district), not "
+                f"an id or a name per polygon, or narrow "
+                f"classification_where / source_where."
+            )
+
+        # A field with a value per polygon is refused below, after the
+        # polygons are read. Where the service can count distinct values
+        # itself, ask first: one small request instead of thousands of
+        # polygons fetched only to be refused. One more than the cap is
+        # let through, since the service may count NULL as a value.
+        if (cls_meta.get("advancedQueryCapabilities") or {}).get(
+            "supportsCountDistinct"
+        ) is True:
+            n_values = await self._distinct_count(
+                classification_url,
+                classification_where,
+                classification_field,
+                extent_filter,
+            )
+            if (
+                n_values is not None
+                and n_values > self.SPANNING_MAX_VALUES + 1
+            ):
+                raise too_many_values(n_values)
         # One more than the cap, so "more polygons than the cap" is
         # known exactly instead of guessed from a nearly full fetch.
         cls_polys = await self._paged_geojson_fetch(
@@ -9846,15 +9907,7 @@ class ArcGISHubPlugin(DataPlugin):
         for value, geom in valid_cls:
             by_value[value].append(geom)
         if len(by_value) > self.SPANNING_MAX_VALUES:
-            raise ToolInputError(
-                f"`{classification_field}` has {len(by_value):,} distinct "
-                f"values among the classification polygons near the "
-                f"source features, and this tool sends one spatial query "
-                f"per value (at most {self.SPANNING_MAX_VALUES}). Use a "
-                f"field that holds a category (a zone, a district), not "
-                f"an id or a name per polygon, or narrow "
-                f"classification_where / source_where."
-            )
+            raise too_many_values(len(by_value))
         # See EDGE_TOLERANCE_M: without it a parcel sharing an edge with
         # the next zone "spans" both.
         edge_tolerance = self._edge_tolerance_of(src_meta)
