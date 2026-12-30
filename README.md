@@ -112,6 +112,12 @@ not format-clean.
 
 ## Releases
 
+**1.15.5** -- an unknown field name in a WHERE clause that nothing is
+spelled like (`FullName` on a layer with `STREET_NAME`) is answered
+with the layer's fields that share a word with it, or with every field
+of a layer of 30 fields or fewer, so the caller can correct it without
+a `get_layer_schema` call.
+
 **1.15.4** -- the spanning tool refuses a field with too many values
 before it reads the polygons. The refusal added in 1.15.1 came after
 up to 5,000 polygons were fetched with their geometry (about 12

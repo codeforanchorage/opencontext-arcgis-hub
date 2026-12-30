@@ -6,7 +6,7 @@ against injection before they are forwarded to an ArcGIS REST endpoint.
 
 import difflib
 import re
-from typing import Iterable, Optional
+from typing import Iterable, List, Optional
 from core.interfaces import ToolInputError
 
 
@@ -309,11 +309,53 @@ class WhereValidator:
                     f"case-sensitive.)"
                 )
             else:
+                near = cls._fields_like(u, sorted_allowed)
                 parts.append(
                     f"Field {u!r} not found in this layer."
+                    + (
+                        f" {near} (Field names are case-sensitive.)"
+                        if near
+                        else ""
+                    )
                 )
         parts.append(schema_hint or cls.DEFAULT_SCHEMA_HINT)
         raise ToolInputError(" ".join(parts))
+
+    # _fields_like: how many names to offer, and the size of layer
+    # whose every field is listed when none shares a word.
+    FIELDS_LIKE_MAX = 8
+    FIELDS_LIST_ALL_MAX = 30
+    _FIELD_WORD_RE = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|[0-9]+")
+
+    @classmethod
+    def _fields_like(cls, unknown: str, allowed: List[str]) -> str:
+        """What to offer for a field name nothing is spelled like: the
+        layer's fields that share a word with it (``FullName`` ->
+        ``STREET_NAME``), else every field of a small layer. A caller
+        that guessed a name then needs no get_layer_schema call to
+        correct it (log review 2026-12-29). '' when neither applies."""
+        words = {
+            w.lower()
+            for w in cls._FIELD_WORD_RE.findall(unknown)
+            if len(w) >= 3
+        }
+        sharing = [
+            f
+            for f in allowed
+            if words
+            & {w.lower() for w in cls._FIELD_WORD_RE.findall(f)}
+        ]
+        if sharing:
+            shown = sharing[: cls.FIELDS_LIKE_MAX]
+            more = len(sharing) - len(shown)
+            return (
+                "Fields here with a word in common: "
+                + ", ".join(shown)
+                + (f" and {more} more." if more else ".")
+            )
+        if len(allowed) <= cls.FIELDS_LIST_ALL_MAX:
+            return "This layer's fields: " + ", ".join(allowed) + "."
+        return ""
 
 
 class OutFieldsValidator:
