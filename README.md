@@ -112,6 +112,11 @@ not format-clean.
 
 ## Releases
 
+**1.15.6** -- `search_spatial_layers` gives the `not_published` note
+also when it lists layers that share one word with the query ("police
+beat" listed the police facilities layer and said nothing), as
+`find_gis_content` already did.
+
 **1.15.5** -- an unknown field name in a WHERE clause that nothing is
 spelled like (`FullName` on a layer with `STREET_NAME`) is answered
 with the layer's fields that share a word with it, or with every field

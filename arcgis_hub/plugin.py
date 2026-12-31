@@ -4362,6 +4362,11 @@ class ArcGISHubPlugin(DataPlugin):
         # As in find_gis_content: direct matches that show the topic,
         # then the ones matched on text inside them, then the extras.
         shown, hidden = self._split_by_topic(query, results)
+        # Nothing has all the words of the query: a subject this portal
+        # is known not to publish is said so, also when layers sharing
+        # one word with it are listed ("police beat" listed the police
+        # facilities with no note, log review 2026-12-30).
+        absent = None if results else self._not_published_caveat(query)
         results = shown + hidden + extras
         inside_caveat = self._inside_match_caveat(query, len(shown), hidden)
         structured = self._item_search_result(
@@ -4377,8 +4382,7 @@ class ArcGISHubPlugin(DataPlugin):
                 "also search the curated public gallery."
             ),
         )
-        absent = None if results else self._not_published_caveat(query)
-        if absent:
+        if absent and not results:
             structured["caveats"] = [
                 {
                     "code": "no_results",
@@ -4407,12 +4411,16 @@ class ArcGISHubPlugin(DataPlugin):
             f"## {city} Spatial Layers: '{query}' "
             f"({len(results)} results)\n\n"
         )
+        if absent:
+            text += f"> **NOT PUBLISHED:** {absent['message']}\n\n"
         for caveat in extra_caveats:
             text += f"> **ALSO LISTED:** {caveat['message']}\n\n"
         if inside_caveat:
             text += f"> **WEAKER MATCHES:** {inside_caveat['message']}\n\n"
             structured["caveats"].insert(0, inside_caveat)
         structured["caveats"][:0] = extra_caveats
+        if absent:
+            structured["caveats"].insert(0, absent)
         text += self._format_layer_section(results, query)
         text += (
             "\n---\n"
